@@ -34,6 +34,12 @@
 
 修改源码后重新运行 `python build.py`，提交 `dist/acode-git-vue.zip` 的更新，手机端在插件列表点 reload 即可拿到新版本。
 
+**注意：REMOTE 安装要求这个 zip 直链无需登录就能访问。** 上面的 `raw.githubusercontent.com` 链接只在仓库为 public 时有效；private 仓库的 raw/Release 资产链接会返回 404。如果不想公开源码，有三种做法：
+
+1. 源码仓库保持 private，另建**一个** public 仓库只放各个插件的 `dist/*.zip`（所有插件共用一个，不需要每个插件建仓库）。
+2. 把 zip 放到自己的服务器、对象存储或图床等公开直链下，REMOTE 填那个地址。
+3. 用 Cloudflare Worker 之类的代理：服务端带 GitHub Token 读取 private 仓库的 zip，对外暴露一个公开 URL。
+
 本仓库使用 MIT 协议，详见 `LICENSE`。
 
 ## 首次使用
