@@ -40,6 +40,19 @@
 2. 把 zip 放到自己的服务器、对象存储或图床等公开直链下，REMOTE 填那个地址。
 3. 用 Cloudflare Worker 之类的代理：服务端带 GitHub Token 读取 private 仓库的 zip，对外暴露一个公开 URL。
 
+### 报错 "Can't find end of central directory : is this a zip file? ..."
+
+这条报错来自 Acode 内置的 JSZip，意思是**它下载到的内容不是 zip 文件**，不是你插件包本身坏了。按顺序排查：
+
+1. 用手机浏览器直接打开你填的 URL。正常情况会下载一个约 27 KB 的 zip；如果显示 GitHub 网页、`404: Not Found`、登录页，那 Acode 拿到的就是 HTML，必然报这个错。
+2. URL 必须是 **raw** 直链，不是 GitHub 网页链接：
+   - 错：`https://github.com/用户/仓库/blob/main/acode-git-vue-plugin/dist/acode-git-vue.zip`
+   - 对：`https://raw.githubusercontent.com/用户/仓库/main/acode-git-vue-plugin/dist/acode-git-vue.zip`
+3. 确认 `main` 分支和 zip 文件**已经 push 上去**。只 commit 没 push，或仓库刚建好还是空的，raw 链接都是 404。
+4. 路径要完整包含 `acode-git-vue-plugin/dist/acode-git-vue.zip`，目录大小写和文件名必须一致。
+5. 仓库或 zip 不是公开可访问时，按上面三种方案换成公开直链。
+6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `149234f63b75dce5ba64842da8478f3dd02e968ac357bffee7ec86055be0b500`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
+
 本仓库使用 MIT 协议，详见 `LICENSE`。
 
 ## 首次使用

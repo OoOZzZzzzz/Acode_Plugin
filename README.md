@@ -35,6 +35,8 @@ https://raw.githubusercontent.com/<用户名>/<仓库名>/main/acode-git-vue-plu
 
 注意：REMOTE 安装发出的是普通 HTTP GET，不会带 GitHub 登录态，所以 **zip 直链必须公开可访问**。源码仓库可以保持 private，只要另建一个 public 仓库（或一个公开静态托管）专门放各插件的 `dist/*.zip` 即可，所有插件共用一个发布仓库。
 
+如果 Acode 报 `is this a zip file?`，说明下载到的是 HTML/404 而不是 zip：先拿手机浏览器打开这个 URL 确认会下载文件；必须是 `raw.githubusercontent.com` 直链，不能用 `github.com/.../blob/...` 网页链接，且分支和文件必须已经 push。
+
 ## 更新插件
 
 1. 进入插件子目录，改源码。
