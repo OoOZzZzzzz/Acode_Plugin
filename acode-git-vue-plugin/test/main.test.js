@@ -253,11 +253,10 @@ test("registration wires lifecycle, commands, UI and capability detection", asyn
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".browser"));
   assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
   assert.match(page.body.innerHTML, /agv-tab/);
-  assert.equal(observed.length, 5);
-  observed.forEach((item) => {
-    assert.match(item.command, /^command -v /);
-    assert.equal(item.alpine, true);
-  });
+  const probes = observed.filter((item) => /^command -v /.test(item.command));
+  assert.equal(probes.length, 5);
+  probes.forEach((item) => assert.equal(item.alpine, true));
+  assert.ok(observed.some((item) => /init-sandbox\.sh/.test(item.command)));
   assert.ok(acode.settings.list.length >= 3);
 
   acode.unmount();
@@ -402,6 +401,34 @@ test("sidebar registration failure does not break the main panel", async () => {
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
 });
 
+test("environment initialization rebuilds symlinks before any git command", async () => {
+  globalThis.localStorage = fakeStorage();
+  const script = 'ln -s "$NATIVE_DIR/libtalloc.so" "$PREFIX/libtalloc.so"\nln -s "$NATIVE_DIR/libaxs.so" "$PREFIX/axs"';
+  const calls = [];
+  globalThis.Terminal = { async isInstalled() { return true; } };
+  globalThis.Executor = {
+    async execute(command, alpine) {
+      calls.push({ command, alpine });
+      if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return script;
+      return "ok";
+    },
+    async start() { return "uuid"; },
+    async stop() { return "ok"; },
+  };
+  const plugin = new api.AcodePlugin();
+  plugin.root = { querySelector() { return null; } };
+  plugin.secrets = { get: async () => "", set: async () => {}, remove: async () => {} };
+  plugin.render = () => {};
+  plugin.renderSidebar = () => {};
+  const ready = await plugin.ensureEnvironment();
+  assert.equal(ready, true);
+  assert.equal(plugin.state.env.ready, true);
+  assert.equal(plugin.state.env.mode, "alpine");
+  assert.equal(calls.filter((call) => /rm -f .* && ln -s /.test(call.command)).length, 2);
+  assert.ok(calls.every((call) => call.alpine === false));
+  assert.match(plugin.state.log, /符号链接/);
+});
+
 test("capability detection falls back to Android when Alpine is missing", async () => {
   globalThis.localStorage = fakeStorage();
   globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
@@ -484,6 +511,7 @@ test("git commands are separate shell invocations with auth injected", async () 
   const plugin = new api.AcodePlugin();
   plugin.config = { ...plugin.config, alpine: true };
   plugin.state.form.projectDir = "/storage/emulated/0/Projects/demo";
+  plugin.state.env = { installed: true, ready: true, mode: "alpine", detail: "ok" };
   plugin.secrets = {
     get: async () => "ghp_secret",
     set: async () => {},

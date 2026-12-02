@@ -62,7 +62,7 @@
 
 1. 打开插件 → **概览** → 点「检测环境」。
 2. 如显示 git/node/npm 缺失，先确认已在 Acode 里打开过终端并完成 Alpine 初始化（原生环境里没有 git/node/npm）。然后点「一键安装工具链」（在 Alpine 里执行 `apk update && apk add --no-cache git nodejs npm python3`），完成后再点「检测环境」。检测失败时日志区会打印具体命令和错误。
-   - 主面板标题会显示插件内置版本号，例如 `Git + Vue Studio v1.1.2`；插件列表显示的版本来自安装时复制的 `plugin.json`，只有卸载重装才会更新。
+   - 主面板标题会显示插件内置版本号，例如 `Git + Vue Studio v1.2.0`；插件列表显示的版本来自安装时复制的 `plugin.json`，只有卸载重装才会更新。
 3. 点「从文件管理器选择」设置项目目录。**必须选 `/storage/emulated/0/...` 下的真实路径**；SAF 的 `content://` 路径在 Alpine 里不可用。
 4. 到 **仓库** 页填写 GitHub Personal Access Token（只需 `repo` 权限），点「保存 Token」→「验证」。
 5. 需要克隆就填仓库 URL 点「克隆」；已有本地仓库就把项目目录切到仓库根目录。

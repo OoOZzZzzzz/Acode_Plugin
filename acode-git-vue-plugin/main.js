@@ -17,7 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.1.2";
+  var VERSION = "1.2.0";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var TOKEN_KEY = "github_pat";
@@ -48,6 +48,18 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function parseSymlinkPairs(text) {
+    var pairs = [];
+    var regex = /ln\s+-s(?:f)?\s+([^\s]+)\s+([^\s]+)/g;
+    var match;
+    while ((match = regex.exec(String(text || ""))) !== null) {
+      var source = match[1].replace(/^["']|["']$/g, "");
+      var target = match[2].replace(/^["']|["']$/g, "");
+      if (source && target) pairs.push([source, target]);
+    }
+    return pairs;
   }
 
   function binaryProbeCommands(names) {
@@ -481,6 +493,7 @@
       tab: "home",
       busy: false,
       log: "",
+      env: { installed: false, ready: false, mode: "", detail: "尚未检查" },
       caps: null,
       capsMode: "",
       capsText: "尚未检测",
@@ -606,8 +619,11 @@
     this.secrets.get(TOKEN_KEY).then(function (token) {
       self.state.tokenMask = maskSecret(token);
       self.render();
+      return self.ensureEnvironment();
+    }).then(function () {
       return self.detect(false);
-    }).catch(function () {
+    }).catch(function (error) {
+      self.logLine("[启动] " + (error && error.message ? error.message : error));
       self.render();
     });
   };
@@ -994,8 +1010,12 @@
     return executor.execute(command, !!alpine);
   };
 
+  AcodePlugin.prototype.useAlpine = function () {
+    return !!(this.state.env && this.state.env.ready && this.config.alpine !== false);
+  };
+
   AcodePlugin.prototype.run = function (command) {
-    return this.runWith(command, this.config.alpine !== false);
+    return this.runWith(command, this.useAlpine());
   };
 
   AcodePlugin.prototype.start = function (command, onData) {
@@ -1003,7 +1023,7 @@
     if (!executor || typeof executor.start !== "function") {
       throw new Error("Acode Executor 不可用：无法启动后台进程");
     }
-    return executor.start(command, onData, this.config.alpine !== false);
+    return executor.start(command, onData, this.useAlpine());
   };
 
   AcodePlugin.prototype.logLine = function (line) {
@@ -1054,6 +1074,74 @@
         self.busy(false);
         return result;
       });
+  };
+
+  /* ---------- environment ---------- */
+
+  AcodePlugin.prototype.ensureEnvironment = function (force) {
+    if (this._envPromise && !force) return this._envPromise;
+    var self = this;
+    var executor = this.executor();
+    var terminal = typeof globalThis !== "undefined" ? globalThis.Terminal : null;
+    var check = terminal && typeof terminal.isInstalled === "function"
+      ? terminal.isInstalled()
+      : Promise.resolve(true);
+
+    this._envPromise = check.catch(function () { return true; }).then(function (installed) {
+      self.state.env.installed = !!installed;
+      if (!installed) {
+        self.state.env.ready = false;
+        self.state.env.mode = "android";
+        self.state.env.detail = "Alpine 未安装：请先在 Acode 中打开一次终端完成初始化";
+        self.logLine("[环境] " + self.state.env.detail);
+        return false;
+      }
+      if (!executor || typeof executor.execute !== "function") {
+        self.state.env.ready = false;
+        self.state.env.detail = "Acode Executor 不可用";
+        self.logLine("[环境] " + self.state.env.detail);
+        return false;
+      }
+      self.logLine("[环境] 读取 Alpine 初始化脚本，检查符号链接...");
+      return executor.execute('cat "$PREFIX/init-sandbox.sh"', false).then(function (text) {
+        var pairs = parseSymlinkPairs(text);
+        if (!pairs.length) {
+          self.state.env.ready = true;
+          self.state.env.mode = "alpine";
+          self.state.env.detail = "Alpine 脚本无符号链接冲突";
+          self.logLine("[环境] " + self.state.env.detail);
+          return true;
+        }
+        self.logLine("[环境] 初始化脚本含 " + pairs.length + " 个符号链接，正在校验并重建");
+        var results = [];
+        return pairs.reduce(function (chain, pair) {
+          return chain.then(function () {
+            var command = "rm -f " + pair[1] + " && ln -s " + pair[0] + " " + pair[1];
+            return executor.execute(command, false).then(function () { results.push(true); }).catch(function (error) {
+              self.logLine("[环境] 链接重建失败 " + pair[1] + " → " +
+                (error && error.message ? error.message : error));
+              results.push(false);
+            });
+          });
+        }, Promise.resolve()).then(function () {
+          var failed = results.filter(function (value) { return !value; }).length;
+          self.state.env.ready = failed === 0;
+          self.state.env.mode = failed === 0 ? "alpine" : "android";
+          self.state.env.detail = failed === 0
+            ? "Alpine 环境就绪（" + pairs.length + " 个链接已校验）"
+            : failed + " 个符号链接重建失败，已降级到 Android 环境";
+          self.logLine("[环境] " + self.state.env.detail);
+          return self.state.env.ready;
+        });
+      }).catch(function (error) {
+        self.state.env.ready = false;
+        self.state.env.mode = "android";
+        self.state.env.detail = "读取初始化脚本失败：" + (error && error.message ? error.message : error);
+        self.logLine("[环境] " + self.state.env.detail);
+        return false;
+      });
+    });
+    return this._envPromise;
   };
 
   /* ---------- capability & toolchain ---------- */
@@ -1125,14 +1213,18 @@
       if (!executor || typeof executor.start !== "function") {
         throw new Error("Acode Executor 不可用：无法安装工具链");
       }
-      self.logLine("> apk update && apk add --no-cache git nodejs npm python3");
-      return executor.start("apk update && apk add --no-cache git nodejs npm python3", function (type, data) {
-        if (type === "exit") {
-          self.logLine("[安装结束] 退出码 " + data);
-          return;
-        }
-        self.logLine(String(data));
-      }, true).then(function (uuid) {
+      self.logLine("> 先校验环境，再安装 Alpine 工具链");
+      return self.ensureEnvironment(true).then(function (ready) {
+        if (!ready) throw new Error("环境未就绪：" + self.state.env.detail);
+        self.logLine("> apk update && apk add --no-cache git nodejs npm python3");
+        return executor.start("apk update && apk add --no-cache git nodejs npm python3", function (type, data) {
+          if (type === "exit") {
+            self.logLine("[安装结束] 退出码 " + data);
+            return;
+          }
+          self.logLine(String(data));
+        }, true);
+      }).then(function (uuid) {
         self.state.installUuid = uuid;
         self.logLine("[提示] 安装进行中，完成后请再次点击「检测环境」");
       });
@@ -1321,6 +1413,10 @@
   /* ---------- local git ---------- */
 
   AcodePlugin.prototype.gitCommand = function (argumentsText) {
+    if (!this.useAlpine()) {
+      throw new Error("Git 环境未就绪：" + (this.state.env.detail || "请先检测环境") +
+        "。请在概览页点「检测环境」或「修复环境」。");
+    }
     var dir = normalizePath(this.state.form.projectDir) || this.config.projectDir;
     return this.secrets.get(TOKEN_KEY).then(function (token) {
       return "cd " + shq(dir) + " && git " + gitAuthConfig(token) + " " + argumentsText;
@@ -1942,6 +2038,14 @@
   AcodePlugin.prototype.act = function (action) {
     var map = {
       detect: function (self) { return self.detect(true); },
+      fixEnv: function (self) {
+        return self.withBusy(function () {
+          return self.ensureEnvironment(true).then(function (ready) {
+            self.logLine(ready ? "[环境] 修复完成" : "[环境] 修复失败：" + self.state.env.detail);
+            self.render();
+          });
+        });
+      },
       installTools: function (self) { return self.installTools(); },
       pickFolder: function (self) { return self.pickFolder(); },
       saveToken: function (self) { return self.saveToken(); },
@@ -2066,11 +2170,13 @@
         );
       }).join("") +
       "</div>" +
+      '<p class="agv-hint">' + escapeHtml(this.state.env.detail || "尚未检查") + "</p>" +
       '<p class="agv-hint">' + escapeHtml(this.state.capsText) + "</p>" +
       (this.state.capsMode === "android" || !this.state.caps || !this.state.caps.git
         ? '<p class="agv-hint">git/node/npm 在 Alpine 里，不在 Android 系统环境。若全部显示缺失，请先打开 Acode 终端初始化 Alpine，再点「一键安装工具链」。</p>'
         : "") +
       '<div class="agv-actions">' +
+      '<button type="button" data-action="fixEnv">修复 Alpine 环境</button>' +
       '<button type="button" data-action="detect">检测环境</button>' +
       '<button type="button" data-action="installTools">一键安装工具链</button>' +
       "</div>" +
@@ -2363,6 +2469,7 @@
     base64: base64,
     escapeHtml: escapeHtml,
     normalizePath: normalizePath,
+    parseSymlinkPairs: parseSymlinkPairs,
     binaryProbeCommands: binaryProbeCommands,
     fileProbeCommands: fileProbeCommands,
     joinPath: joinPath,
