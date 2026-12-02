@@ -1,1 +1,0 @@
-https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plugin/dist/acode-git-vue.zip
