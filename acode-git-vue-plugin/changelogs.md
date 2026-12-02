@@ -1,5 +1,10 @@
 # 更新记录
 
+## 1.2.2
+
+- 修复在某些 WebView/打包环境下存在 CommonJS 风格 `module` 全局时插件不注册的问题：现在无论 `module` 是否存在，只要在 Acode 内就一定会调用 `setPluginInit`。
+- 精简 `plugin.json` 到兼容旧版 Acode 的最小字段集，移除可选字段，避免安装器校验差异导致失败。
+
 ## 1.2.1
 
 - 降低 `minVersionCode` 到 290，兼容更多 Acode 版本，避免安装被最低版本校验挡住。

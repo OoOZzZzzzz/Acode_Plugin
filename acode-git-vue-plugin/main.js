@@ -7,17 +7,17 @@
  */
 (function (root, factory) {
   var api = factory(root);
+  root.__ACODE_GIT_VUE__ = api;
+  // Always register inside Acode, even if a CommonJS-like `module` global exists.
+  if (root.acode) api.register(root.acode);
   if (typeof module === "object" && module.exports) {
     module.exports = api;
-  } else {
-    root.__ACODE_GIT_VUE__ = api;
-    if (root.acode) api.register(root.acode);
   }
 })(typeof window !== "undefined" ? window : globalThis, function (root) {
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.2.1";
+  var VERSION = "1.2.2";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var TOKEN_KEY = "github_pat";
