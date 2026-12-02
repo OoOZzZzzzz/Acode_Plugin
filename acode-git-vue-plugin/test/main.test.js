@@ -253,10 +253,8 @@ test("registration wires lifecycle, commands, UI and capability detection", asyn
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".browser"));
   assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
   assert.match(page.body.innerHTML, /agv-tab/);
-  const probes = observed.filter((item) => /^command -v /.test(item.command));
-  assert.equal(probes.length, 5);
-  probes.forEach((item) => assert.equal(item.alpine, true));
-  assert.ok(observed.some((item) => /init-sandbox\.sh/.test(item.command)));
+  // Startup is now side-effect free: dependency checks are manual from the overview page.
+  assert.equal(observed.length, 0);
   assert.ok(acode.settings.list.length >= 3);
 
   acode.unmount();
@@ -399,6 +397,14 @@ test("sidebar registration failure does not break the main panel", async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
+});
+
+test("manifest allows old Acode builds and declares no store dependencies", () => {
+  const manifest = JSON.parse(require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "plugin.json"), "utf8"));
+  assert.ok(manifest.minVersionCode <= 290);
+  assert.ok(!manifest.dependencies || manifest.dependencies.length === 0);
+  assert.equal(manifest.main, "main.js");
+  assert.equal(manifest.license, "MIT");
 });
 
 test("environment initialization rebuilds symlinks before any git command", async () => {

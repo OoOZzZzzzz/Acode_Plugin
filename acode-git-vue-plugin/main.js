@@ -17,7 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.2.0";
+  var VERSION = "1.2.1";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var TOKEN_KEY = "github_pat";
@@ -618,12 +618,10 @@
 
     this.secrets.get(TOKEN_KEY).then(function (token) {
       self.state.tokenMask = maskSecret(token);
+      self.state.env.detail = "尚未检查，请在概览页手动检测或安装依赖";
+      self.state.capsText = "尚未检测";
       self.render();
-      return self.ensureEnvironment();
-    }).then(function () {
-      return self.detect(false);
-    }).catch(function (error) {
-      self.logLine("[启动] " + (error && error.message ? error.message : error));
+    }).catch(function () {
       self.render();
     });
   };
