@@ -44,7 +44,7 @@ Acode 没有"填 GitHub 仓库/文件夹地址自动安装"的功能。REMOTE �
 1. 进入插件子目录，改源码。
 2. 运行 `python build.py` 重新生成 `dist/*.zip`。
 3. 在根目录提交源码和 zip。
-4. push 后，手机端在插件列表点 reload 即可更新。
+4. push 后，手机端卸载旧插件，再用同一个 REMOTE 地址重新安装即可更新。Acode 不对 REMOTE 插件自动提示更新。
 
 ## 协议
 

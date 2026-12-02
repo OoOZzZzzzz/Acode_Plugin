@@ -22,7 +22,7 @@
 3. Acode → 设置 → 插件 → `+` → **LOCAL** → 选择该 zip。
 4. 安装后从「扩展」页签或命令面板打开插件。
 
-也可以用 `python build.py --serve 3000` 在电脑上起一个临时 HTTP 服务，手机用 **REMOTE** 方式输入 `http://电脑IP:3000/acode-git-vue.zip` 安装，开发时改完代码点扩展页签里的 reload 即可热更新。
+也可以用 `python build.py --serve 3000` 在电脑上起一个临时 HTTP 服务，手机用 **REMOTE** 方式输入 `http://电脑IP:3000/acode-git-vue.zip` 安装。改完代码重新构建后，需要卸载插件再重新安装才能加载新版本。
 
 ### 通过 GitHub 远程安装
 
@@ -35,7 +35,7 @@
 
 **Acode 不支持"输入 GitHub 仓库/文件夹地址自动打包安装"。** 官方安装方式只有三种：插件商店、LOCAL 选择本地 zip、REMOTE 填 zip 直链（或已发布到 acode.app 的插件 id）。源码里 REMOTE 把输入直接交给下载器，再交给 JSZip 解压，所以填 `https://github.com/.../tree/main/...` 这类仓库文件夹地址，下载到的是 HTML 页面，必然失败；填不带 `https://` 的路径会被当成插件 id 去商店查，也会失败。最直接的安装方式是把 zip 复制到手机后用 **LOCAL** 选择。
 
-修改源码后重新运行 `python build.py`，提交 `dist/acode-git-vue.zip` 的更新，手机端在插件列表点 reload 即可拿到新版本。
+修改源码后重新运行 `python build.py`，提交 `dist/acode-git-vue.zip` 的更新并 push。Acode 不会给 REMOTE 安装的插件自动提示更新；请先在插件管理里卸载旧插件，再用同一个 REMOTE 地址重新安装。
 
 **注意：REMOTE 安装要求这个 zip 直链无需登录就能访问。** 上面的 `raw.githubusercontent.com` 链接只在仓库为 public 时有效；private 仓库的 raw/Release 资产链接会返回 404。如果不想公开源码，有三种做法：
 
