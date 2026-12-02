@@ -49,6 +49,19 @@
       .replace(/'/g, "&#39;");
   }
 
+  function binaryProbeCommands(names) {
+    return (names || []).map(function (name) {
+      return "command -v " + name;
+    });
+  }
+
+  function fileProbeCommands(dir, names) {
+    var target = normalizePath(dir);
+    return (names || []).map(function (name) {
+      return "cd " + shq(target) + " && [ -e " + shq(name) + " ] && echo 1 || echo 0";
+    });
+  }
+
   function normalizePath(value) {
     var path = String(value == null ? "" : value).trim().replace(/^["']|["']$/g, "");
     if (!path) return "";
@@ -529,6 +542,26 @@
           self.act("quickCommitPush");
           return true;
         }
+      },
+      {
+        name: PLUGIN_ID + ".run",
+        description: "Git + Vue Studio: 运行项目",
+        bindKey: { win: "Ctrl-Alt-R", mac: "Command-Alt-R" },
+        exec: function () {
+          self.open();
+          self.act("smartRun");
+          return true;
+        }
+      },
+      {
+        name: PLUGIN_ID + ".browser",
+        description: "Git + Vue Studio: 打开浏览器",
+        bindKey: { win: "Ctrl-Alt-B", mac: "Command-Alt-B" },
+        exec: function () {
+          self.open();
+          self.act("openBrowser");
+          return true;
+        }
       }
     ];
     descriptors.forEach(function (descriptor) {
@@ -544,8 +577,16 @@
       });
     });
 
-    this.checkCompatibility();
-    this.registerSidebar();
+    try {
+      this.checkCompatibility();
+    } catch (error) {
+      this.logLine("[兼容] 检测失败：" + (error && error.message ? error.message : error));
+    }
+    try {
+      this.registerSidebar();
+    } catch (error) {
+      this.logLine("[兼容] 侧栏注册失败：" + (error && error.message ? error.message : error) + "，主面板仍可用");
+    }
 
     if (this.root && typeof this.root.addEventListener === "function") {
       this.onClick = this.onClick.bind(this);
@@ -1015,10 +1056,14 @@
     var self = this;
     return this.withBusy(function () {
       self.logLine("> 检测 Alpine 工具链...");
-      var probe =
-        "for c in git node npm python3 busybox; do " +
-        'if command -v "$c" >/dev/null 2>&1; then echo "$c=1"; else echo "$c=0"; fi; done';
-      return self.run(probe).then(function (output) {
+      var names = ["git", "node", "npm", "python3", "busybox"];
+      var commands = binaryProbeCommands(names);
+      return Promise.all(commands.map(function (command) {
+        return self.run(command).then(function () { return "1"; }).catch(function () { return "0"; });
+      })).then(function (values) {
+        var output = names.map(function (name, index) {
+          return name + "=" + values[index];
+        }).join("\n");
         self.state.caps = parseCapabilities(output);
         var caps = self.state.caps;
         self.state.capsText =
@@ -1627,15 +1672,16 @@
   AcodePlugin.prototype.detectProject = function () {
     var self = this;
     var dir = normalizePath(this.state.form.projectDir) || this.config.projectDir;
-    var probe =
-      "cd " + shq(dir) + " && " +
-      "for f in package.json vite.config.js vite.config.ts vue.config.js index.html; do " +
-      'if [ -e "$f" ]; then echo "$f=1"; else echo "$f=0"; fi; done';
-    return this.run(probe).then(function (output) {
+    var names = ["package.json", "vite.config.js", "vite.config.ts", "vue.config.js", "index.html"];
+    var commands = fileProbeCommands(dir, names);
+    return Promise.all(commands.map(function (command) {
+      return self.run(command).then(function (output) {
+        return String(output || "").trim() === "1" ? "1" : "0";
+      }).catch(function () { return "0"; });
+    })).then(function (values) {
       var flags = {};
-      String(output || "").split(/\r?\n/).forEach(function (line) {
-        var match = /^([^=]+)=([01])$/.exec(line.trim());
-        if (match) flags[match[1]] = match[2] === "1";
+      names.forEach(function (name, index) {
+        flags[name] = values[index] === "1";
       });
       if (!flags["package.json"]) {
         return {
@@ -2276,6 +2322,8 @@
     base64: base64,
     escapeHtml: escapeHtml,
     normalizePath: normalizePath,
+    binaryProbeCommands: binaryProbeCommands,
+    fileProbeCommands: fileProbeCommands,
     joinPath: joinPath,
     toFileUrl: toFileUrl,
     parsePort: parsePort,

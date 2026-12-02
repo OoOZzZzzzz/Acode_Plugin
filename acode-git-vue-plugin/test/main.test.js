@@ -239,17 +239,22 @@ test("registration wires lifecycle, commands, UI and capability detection", asyn
   assert.equal(acode.id, api.PLUGIN_ID);
   assert.equal(acode.commands.size, 0); // commands are registered when init runs
 
+
   const page = fakePage();
   await acode.init("file:///plugin/dir/", page, { ctx: null, firstInit: true });
   await new Promise((resolve) => setImmediate(resolve)); // init schedules detection asynchronously
 
-  assert.equal(acode.commands.size, 2);
+  assert.equal(acode.commands.size, 4);
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".open"));
+  assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
+  assert.ok(acode.commands.has(api.PLUGIN_ID + ".browser"));
   assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
   assert.match(page.body.innerHTML, /agv-tab/);
-  assert.equal(observed.length, 1);
-  assert.match(observed[0].command, /command -v/);
-  assert.equal(observed[0].alpine, true);
+  assert.equal(observed.length, 5);
+  observed.forEach((item) => {
+    assert.match(item.command, /^command -v /);
+    assert.equal(item.alpine, true);
+  });
   assert.ok(acode.settings.list.length >= 3);
 
   acode.unmount();
@@ -353,6 +358,45 @@ test("portability issues flag CRLF, missing attributes and token leakage", () =>
   });
   assert.equal(issues.length, 4);
   assert.deepEqual(api.portabilityIssues({ autocrlf: "false", hasCrlf: false, gitattributes: true, remoteHasToken: false }), []);
+});
+
+test("capability and file probes never emit shell for/do loops", () => {
+  const binaries = api.binaryProbeCommands(["git", "node", "npm"]);
+  assert.deepEqual(binaries, ["command -v git", "command -v node", "command -v npm"]);
+  const files = api.fileProbeCommands("/sdcard/demo", ["package.json", "index.html"]);
+  assert.equal(files.length, 2);
+  files.forEach((cmd) => {
+    assert.match(cmd, /^cd '\/sdcard\/demo' && \[ -e '/);
+    assert.doesNotMatch(cmd, /\bfor\b|\bdo\b/);
+  });
+  binaries.forEach((cmd) => assert.doesNotMatch(cmd, /\bfor\b|\bdo\b/));
+});
+
+test("sidebar registration failure does not break the main panel", async () => {
+  globalThis.localStorage = fakeStorage();
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  globalThis.Executor = {
+    async execute() { return ""; },
+    async start() { return "uuid"; },
+    async stop() { return "ok"; },
+  };
+  const acode = fakeAcode();
+  const originalRequire = acode.require;
+  acode.require = (name) => {
+    if (name === "sidebarApps") {
+      return {
+        add() { throw new Error("sidebar unavailable"); },
+        remove() {},
+      };
+    }
+    return originalRequire(name);
+  };
+  api.register(acode);
+  const page = fakePage();
+  await acode.init("file:///plugin/", page, { ctx: null });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
+  assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
 });
 
 test("sidebar app is registered and removed through the official API", async () => {
