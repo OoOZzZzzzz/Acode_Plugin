@@ -9,6 +9,7 @@ const observed = [];
 const originalExecutor = globalThis.Executor;
 const originalDocument = globalThis.document;
 const originalLocalStorage = globalThis.localStorage;
+const originalTerminal = globalThis.Terminal;
 
 function fakeStorage() {
   const data = new Map();
@@ -96,6 +97,8 @@ test.afterEach(() => {
   else globalThis.document = originalDocument;
   if (originalLocalStorage === undefined) delete globalThis.localStorage;
   else globalThis.localStorage = originalLocalStorage;
+  if (originalTerminal === undefined) delete globalThis.Terminal;
+  else globalThis.Terminal = originalTerminal;
 });
 
 test("shq escapes single quotes for the shell", () => {
@@ -397,6 +400,31 @@ test("sidebar registration failure does not break the main panel", async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
+});
+
+test("capability detection falls back to Android when Alpine is missing", async () => {
+  globalThis.localStorage = fakeStorage();
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  globalThis.Terminal = { async isInstalled() { return false; } };
+  globalThis.Executor = {
+    async execute(command, alpine) {
+      if (alpine) throw new Error("alpine not installed");
+      return "/system/bin/" + command.split(" ")[1];
+    },
+    async start() { return "uuid"; },
+    async stop() { return "ok"; },
+  };
+  const plugin = new api.AcodePlugin();
+  plugin.acode = { pushNotification() {} };
+  plugin.root = { querySelector() { return null; } };
+  plugin.secrets = { get: async () => "", set: async () => {}, remove: async () => {} };
+  plugin.render = () => {};
+  plugin.renderSidebar = () => {};
+  await plugin.detect(false);
+  assert.equal(plugin.state.capsMode, "android");
+  assert.equal(plugin.state.caps.git, true);
+  assert.equal(plugin.state.caps.npm, true);
+  assert.match(plugin.state.log, /Alpine 尚未安装/);
 });
 
 test("sidebar app is registered and removed through the official API", async () => {

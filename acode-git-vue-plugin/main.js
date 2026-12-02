@@ -17,6 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
+  var VERSION = "1.1.2";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var TOKEN_KEY = "github_pat";
@@ -481,6 +482,7 @@
       busy: false,
       log: "",
       caps: null,
+      capsMode: "",
       capsText: "尚未检测",
       repos: [],
       tokenMask: "未设置",
@@ -984,12 +986,16 @@
     });
   };
 
-  AcodePlugin.prototype.run = function (command) {
+  AcodePlugin.prototype.runWith = function (command, alpine) {
     var executor = this.executor();
     if (!executor || typeof executor.execute !== "function") {
       throw new Error("Acode Executor 不可用：请升级 Acode 或检查终端组件是否启用");
     }
-    return executor.execute(command, this.config.alpine !== false);
+    return executor.execute(command, !!alpine);
+  };
+
+  AcodePlugin.prototype.run = function (command) {
+    return this.runWith(command, this.config.alpine !== false);
   };
 
   AcodePlugin.prototype.start = function (command, onData) {
@@ -1055,19 +1061,50 @@
   AcodePlugin.prototype.detect = function (announce) {
     var self = this;
     return this.withBusy(function () {
-      self.logLine("> 检测 Alpine 工具链...");
+      self.logLine("> 检测工具链...");
       var names = ["git", "node", "npm", "python3", "busybox"];
       var commands = binaryProbeCommands(names);
-      return Promise.all(commands.map(function (command) {
-        return self.run(command).then(function () { return "1"; }).catch(function () { return "0"; });
-      })).then(function (values) {
+      var terminal = typeof globalThis !== "undefined" ? globalThis.Terminal : null;
+      var check = terminal && typeof terminal.isInstalled === "function"
+        ? terminal.isInstalled()
+        : Promise.resolve(true);
+
+      function probe(alpine) {
+        return Promise.all(commands.map(function (command) {
+          return self.runWith(command, alpine).then(function () {
+            return "1";
+          }).catch(function (error) {
+            self.logLine("[探测失败] " + (alpine ? "Alpine" : "Android") + " " + command +
+              " → " + (error && error.message ? error.message : error));
+            return "0";
+          });
+        }));
+      }
+
+      return check.catch(function () { return true; }).then(function (installed) {
+        if (!installed) {
+          self.logLine("[环境] Alpine 尚未安装。请先打开 Acode 终端完成初始化，再点「一键安装工具链」。");
+        }
+        var preferAlpine = installed && self.config.alpine !== false;
+        return probe(preferAlpine).then(function (values) {
+          if (preferAlpine && values.every(function (value) { return value === "0"; })) {
+            self.logLine("[环境] Alpine 探测全部失败，改用 Android 环境复核。");
+            return probe(false).then(function (fallback) {
+              return { values: fallback, mode: "android" };
+            });
+          }
+          return { values: values, mode: preferAlpine ? "alpine" : "android" };
+        });
+      }).then(function (result) {
         var output = names.map(function (name, index) {
-          return name + "=" + values[index];
+          return name + "=" + result.values[index];
         }).join("\n");
         self.state.caps = parseCapabilities(output);
+        self.state.capsMode = result.mode;
         var caps = self.state.caps;
         self.state.capsText =
-          "git " + (caps.git ? "就绪" : "缺失") +
+          "环境 " + result.mode +
+          " · git " + (caps.git ? "就绪" : "缺失") +
           " · node " + (caps.node ? "就绪" : "缺失") +
           " · npm " + (caps.npm ? "就绪" : "缺失") +
           " · python3 " + (caps.python3 ? "就绪" : "缺失");
@@ -2030,6 +2067,9 @@
       }).join("") +
       "</div>" +
       '<p class="agv-hint">' + escapeHtml(this.state.capsText) + "</p>" +
+      (this.state.capsMode === "android" || !this.state.caps || !this.state.caps.git
+        ? '<p class="agv-hint">git/node/npm 在 Alpine 里，不在 Android 系统环境。若全部显示缺失，请先打开 Acode 终端初始化 Alpine，再点「一键安装工具链」。</p>'
+        : "") +
       '<div class="agv-actions">' +
       '<button type="button" data-action="detect">检测环境</button>' +
       '<button type="button" data-action="installTools">一键安装工具链</button>' +
@@ -2230,7 +2270,7 @@
     }[this.state.tab] || "";
     this.root.innerHTML =
       '<div class="agv">' +
-      '<div class="agv-head"><strong>Git + Vue Studio</strong>' +
+      '<div class="agv-head"><strong>Git + Vue Studio v' + VERSION + "</strong>" +
       '<span class="agv-head-actions">' +
       '<button type="button" data-action="smartRun" class="primary">运行</button>' +
       '<button type="button" data-action="openBrowser">浏览器</button>' +
@@ -2316,6 +2356,7 @@
 
   return {
     PLUGIN_ID: PLUGIN_ID,
+    VERSION: VERSION,
     register: register,
     AcodePlugin: AcodePlugin,
     shq: shq,

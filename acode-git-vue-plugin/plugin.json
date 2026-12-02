@@ -1,7 +1,7 @@
 {
   "id": "com.lishi.acode-git-vue",
   "name": "Git + Vue Studio",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "main": "main.js",
   "minVersionCode": 1002,
   "price": 0,
