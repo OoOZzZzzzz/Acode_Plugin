@@ -6,11 +6,11 @@
 https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plugin/dist/acode-git-vue.zip
 ```
 
-同一个地址也放在 `remote-install-url.txt` 里，方便直接复制。
+同一个地址也写进了 `acode-git-vue-plugin/readme.md` 顶部（插件详情页可直接复制）以及打包后的 zip 内。
 
 ## Acode 操作步骤
 
-1. 在根目录执行 `git push -u origin main`（zip 已在提交 `dfbf400` 里，push 后即可用）。
+1. 在根目录执行 `git push -u origin main`（`dist/acode-git-vue.zip` 已纳入版本控制，push 后即可用）。
 2. 手机 Acode → 设置 → 插件 → `+` → **REMOTE**。
 3. 粘贴上面的地址 → 确认安装。
 4. 如果更新了插件：重新 `python build.py` → 提交 zip → push → 手机端 **卸载旧插件**，再用同一个 REMOTE 地址重新安装。Acode 对 REMOTE/本地 zip 安装的插件不会自动提示更新，也没有可靠的"原地更新"按钮，卸载重装是最稳的方式。
