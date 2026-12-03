@@ -17,10 +17,17 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.2.2";
+  var VERSION = "1.3.0";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
+  var JOURNAL_KEY = PLUGIN_ID + ".journal";
+  var ENV_CACHE_KEY = PLUGIN_ID + ".env";
   var TOKEN_KEY = "github_pat";
+  /* Everything the plugin creates on disk lives below PLUGIN_HOME so that the
+   * cleanup action can prove a path is ours before removing it. */
+  var PLUGIN_HOME = "/storage/emulated/0/.acode-git-vue";
+  var TOOL_PACKAGES = ["git", "nodejs", "npm", "python3"];
+  var ENV_CACHE_TTL = 10 * 60 * 1000;
 
   /* ------------------------------------------------------------------ *
    * Pure helpers (exported for tests)
@@ -413,11 +420,309 @@
     return issues;
   }
 
+  /* Monochrome sidebar icon: Acode turns this into a CSS mask, so every
+   * shape must be filled with a solid colour and stay readable at 16-24 px. */
+  /* ------------------------------------------------------------------ *
+   * Environment model (pure)
+   * ------------------------------------------------------------------ */
+
+  function parseFlags(text) {
+    var result = {};
+    String(text == null ? "" : text).split(/\r?\n/).forEach(function (line) {
+      var match = /^([A-Za-z0-9_]+)=([01])$/.exec(line.trim());
+      if (match) result[match[1]] = match[2] === "1";
+    });
+    return result;
+  }
+
+  function sanitizePackageNames(names) {
+    return (names || []).filter(function (name) {
+      return typeof name === "string" && /^[a-z0-9][a-z0-9._-]*$/.test(name);
+    });
+  }
+
+  /* `apk info -e` is the only reliable "is this package installed" probe.
+   * One command per package, no shell loops (Acode wraps commands in `sh -c`). */
+  function apkPresenceCommand(names) {
+    return sanitizePackageNames(names).map(function (name) {
+      return "apk info -e " + name + " >/dev/null 2>&1 && echo " + name + "=1 || echo " + name + "=0";
+    }).join("; ");
+  }
+
+  function apkInstallCommand(names) {
+    var clean = sanitizePackageNames(names);
+    if (!clean.length) return "";
+    return "apk update && apk add --no-cache " + clean.join(" ");
+  }
+
+  function apkRemoveCommand(names) {
+    var clean = sanitizePackageNames(names);
+    if (!clean.length) return "";
+    return "apk del " + clean.join(" ");
+  }
+
+  /* Symbols links declared by Acode's own init-sandbox.sh. Rebuilding them is
+   * the single most common reason git/node "disappear" on a fresh Android
+   * install, so we inspect before touching anything. */
+  function symlinkProbeCommand(pairs) {
+    return (pairs || []).map(function (pair, index) {
+      var target = pair[1];
+      var quoted = '"' + String(target).replace(/"/g, '\"') + '"';
+      return "if [ -L " + quoted + " ]; then echo L" + index + "=1; " +
+        "elif [ -e " + quoted + " ]; then echo L" + index + "=3; " +
+        "else echo L" + index + "=0; fi";
+    }).join("; ");
+  }
+
+  function planSymlinkRepairs(pairs, probeText) {
+    var states = {};
+    String(probeText == null ? "" : probeText).split(/\r?\n/).forEach(function (line) {
+      var match = /^L(\d+)=([013])$/.exec(line.trim());
+      if (match) states[match[1]] = match[2];
+    });
+    return (pairs || []).map(function (pair, index) {
+      var state = states[String(index)];
+      var action = state === "1" ? "ok" : state === "0" ? "create" : state === "3" ? "conflict" : "unknown";
+      return { source: pair[0], target: pair[1], action: action };
+    });
+  }
+
+  function repairCommands(plan) {
+    /* Double quotes (not single) so / still expand the way
+     * Acode's own init-sandbox.sh intends. */
+    function dq(value) {
+      return '"' + String(value == null ? "" : value).replace(/"/g, '\"') + '"';
+    }
+    return (plan || []).filter(function (item) {
+      return item.action === "create";
+    }).map(function (item) {
+      return "ln -s " + dq(item.source) + " " + dq(item.target);
+    });
+  }
+
+  /* Turns raw capability flags into the single line the UI shows. Keeping this
+   * pure makes "why is the banner red" answerable in a unit test. */
+  function summarizeEnvironment(input) {
+    var data = input || {};
+    var caps = data.caps || null;
+    if (!caps) {
+      return {
+        level: "unknown",
+        headline: "尚未检测环境",
+        detail: "首次使用时自动检测，也可手动点「检测环境」",
+        missing: [],
+        installable: true
+      };
+    }
+    var missing = ["git", "node", "npm"].filter(function (key) { return !caps[key]; });
+    var mode = data.mode || "unknown";
+    if (caps.git && caps.node && caps.npm) {
+      return {
+        level: "ok",
+        headline: "环境就绪 · " + mode,
+        detail: caps.python3 ? "git / node / npm / python3 全部可用" : "git / node / npm 可用；静态预览将用 BusyBox",
+        missing: [],
+        installable: false
+      };
+    }
+    if (caps.git) {
+      return {
+        level: "warn",
+        headline: "部分可用 · " + mode,
+        detail: "缺少 " + missing.join(" / ") + "，可一键安装工具链",
+        missing: missing,
+        installable: true
+      };
+    }
+    return {
+      level: "blocked",
+      headline: "命令行环境不可用",
+      detail: data.terminalInstalled === false
+        ? "未检测到 Alpine 终端：先在 Acode 终端里执行一次初始化"
+        : mode === "android"
+          ? "当前在 Android 系统环境执行；git / node 通常只在 Alpine 里，请在插件设置中启用 Alpine 沙箱"
+          : "Alpine 已安装但 git 不可用，点「修复环境」重建符号链接",
+      missing: missing,
+      installable: true
+    };
+  }
+
+  function capabilityText(caps, mode) {
+    var data = caps || {};
+    function state(flag) {
+      return flag ? "就绪" : "缺失";
+    }
+    return "环境 " + (mode || "未知") + " · git " + state(data.git) +
+      " · node " + state(data.node) + " · npm " + state(data.npm) +
+      " · python3 " + state(data.python3);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Install journal + cleanup planning (pure)
+   * ------------------------------------------------------------------ */
+
+  function nowStamp() {
+    try {
+      return new Date().toISOString();
+    } catch (error) {
+      return "";
+    }
+  }
+
+  /* Only paths that live inside the plugin's own directory may ever be removed.
+   * Anything else - projects, .git, node_modules, other plugins - is untouchable. */
+  function isSafeRemovalPath(path, roots) {
+    var clean = normalizePath(path);
+    if (!clean) return false;
+    if (!/^\/[^\/]+\/[^\/]/.test(clean)) return false;
+    if (/[*?\[\]{}]/.test(clean)) return false;
+    if (/\.\.(\/|$)/.test(clean)) return false;
+    var denied = [
+      "/", "/storage", "/storage/emulated", "/storage/emulated/0", "/sdcard",
+      "/data", "/data/data", "/data/user", "/data/local", "/system", "/system/bin",
+      "/root", "/tmp", "/sdcard/Android"
+    ];
+    if (denied.indexOf(clean) >= 0) return false;
+    var allowed = (roots && roots.length ? roots : [PLUGIN_HOME]).map(normalizePath).filter(Boolean);
+    return allowed.some(function (root) {
+      return clean === root || clean.indexOf(root + "/") === 0;
+    });
+  }
+
+  function createJournal() {
+    var stamp = nowStamp();
+    return { version: 1, createdAt: stamp, updatedAt: stamp, apk: {}, dirs: [], notes: [] };
+  }
+
+  function normalizeJournal(raw) {
+    var journal = createJournal();
+    if (!raw || typeof raw !== "object") return journal;
+    journal.createdAt = String(raw.createdAt || journal.createdAt);
+    journal.updatedAt = String(raw.updatedAt || journal.updatedAt);
+    if (raw.apk && typeof raw.apk === "object") {
+      Object.keys(raw.apk).forEach(function (name) {
+        if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) return;
+        var entry = raw.apk[name] || {};
+        journal.apk[name] = {
+          preexisting: !!entry.preexisting,
+          installedByUs: !!entry.installedByUs,
+          at: String(entry.at || "")
+        };
+      });
+    }
+    journal.dirs = (Array.isArray(raw.dirs) ? raw.dirs : []).filter(function (dir) {
+      return typeof dir === "string" && dir;
+    });
+    journal.notes = (Array.isArray(raw.notes) ? raw.notes : []).filter(function (note) {
+      return typeof note === "string" && note;
+    });
+    return journal;
+  }
+
+  /* Merge a fresh `apk info -e` snapshot into the journal. Packages that were
+   * already present are flagged so cleanup never removes someone else's work. */
+  function recordApkSnapshot(journal, presence) {
+    var next = normalizeJournal(journal);
+    var stamp = nowStamp();
+    Object.keys(presence || {}).forEach(function (name) {
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) return;
+      var exists = !!presence[name];
+      var entry = next.apk[name] || { preexisting: false, installedByUs: false, at: "" };
+      if (exists && !entry.preexisting && !entry.installedByUs) {
+        entry.preexisting = true;
+        entry.at = entry.at || stamp;
+      }
+      next.apk[name] = entry;
+    });
+    next.updatedAt = stamp;
+    return next;
+  }
+
+  function planCleanup(journalInput, options) {
+    var journal = normalizeJournal(journalInput);
+    var opts = options || {};
+    var owned = Object.keys(journal.apk).filter(function (name) {
+      var entry = journal.apk[name];
+      return entry.installedByUs && !entry.preexisting;
+    }).sort();
+    var steps = [
+      {
+        id: "processes",
+        kind: "runtime",
+        risk: "low",
+        title: "停止插件启动的后台进程",
+        detail: "Vite / 静态服务器 / npm install"
+      },
+      {
+        id: "registrations",
+        kind: "runtime",
+        risk: "low",
+        title: "注销侧栏、命令与图标",
+        detail: "侧栏应用、命令面板入口、返回键栈、图标注册"
+      },
+      {
+        id: "secrets",
+        kind: "secret",
+        risk: "low",
+        title: "删除 GitHub Token",
+        detail: "保存在 Acode 加密 PluginContext 中"
+      },
+      {
+        id: "storage",
+        kind: "localStorage",
+        risk: "low",
+        title: "删除插件配置与安装台账",
+        detail: "本地存储里的 3 个键",
+        keys: [CONFIG_KEY, JOURNAL_KEY, ENV_CACHE_KEY]
+      }
+    ];
+    if (owned.length) {
+      steps.push({
+        id: "apk",
+        kind: "apk",
+        risk: "high",
+        title: opts.removeToolchain ? "卸载本插件安装的工具链" : "卸载本插件安装的工具链（默认保留）",
+        detail: "apk del " + owned.join(" "),
+        packages: owned
+      });
+    }
+    var dirs = journal.dirs.filter(function (dir) { return isSafeRemovalPath(dir); });
+    if (dirs.length) {
+      steps.push({
+        id: "files",
+        kind: "files",
+        risk: "medium",
+        title: "删除插件自建目录",
+        detail: dirs.join("\n"),
+        paths: dirs
+      });
+    }
+    var keeps = [
+      "你的项目目录、git 历史与 node_modules",
+      "项目内的 .gitattributes / .gitignore",
+      "其他插件与 Acode 自身的数据",
+      "Acode 或其他插件原先就装过的 Alpine 包"
+    ];
+    if (owned.length && !opts.removeToolchain) {
+      keeps.unshift("本插件安装的工具链（" + owned.join(" / ") + "）");
+    }
+    var warnings = [];
+    journal.dirs.forEach(function (dir) {
+      if (!isSafeRemovalPath(dir)) warnings.push("已跳过不在插件目录内的路径：" + dir);
+    });
+    return { steps: steps, keeps: keeps, warnings: warnings, packages: owned };
+  }
+
   var SIDEBAR_ICON_SVG =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
-    '<path d="M6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2z' +
-    'M6 9v6a3 3 0 0 0 3 3h6a3 3 0 1 0 0-6h-6V9H6zm9 5a1 1 0 1 1 0 2 1 1 0 0 1 0-2z' +
-    'M18 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"/></svg>';
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">' +
+    '<path d="M6.6 5.2v13.6" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/>' +
+    '<path d="M6.6 11.4c0 3.3 2.5 5.2 5.7 5.2h3.1c1.3 0 2.1-.8 2.1-2.1" ' +
+    'stroke="#fff" stroke-width="2.5" stroke-linecap="round"/>' +
+    '<circle cx="6.6" cy="4.4" r="2.5" fill="#fff"/>' +
+    '<circle cx="6.6" cy="19.6" r="2.5" fill="#fff"/>' +
+    '<circle cx="17.5" cy="4.4" r="2.5" fill="#fff"/>' +
+    '<path d="M17.5 6.9v5.2" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/>' +
+    '</svg>';
 
   /* ------------------------------------------------------------------ *
    * Runtime state
@@ -493,7 +798,19 @@
       tab: "home",
       busy: false,
       log: "",
-      env: { installed: false, ready: false, mode: "", detail: "尚未检查" },
+      env: {
+        status: "unknown",
+        level: "unknown",
+        ready: false,
+        installed: false,
+        terminalInstalled: null,
+        mode: "",
+        detail: "尚未检测",
+        headline: "",
+        missing: [],
+        links: null,
+        checkedAt: 0
+      },
       caps: null,
       capsMode: "",
       capsText: "尚未检测",
@@ -511,13 +828,15 @@
       sidebarListeners: [],
       compat: null,
       portability: null,
+      journal: null,
+      cleanup: null,
+      logOpen: false,
       shown: false,
       form: {},
       lastError: ""
     };
     this.cleanup = [];
   }
-
   AcodePlugin.prototype.init = function (acode, baseUrl, page, options) {
     this.acode = acode;
     this.baseUrl = String(baseUrl || "").replace(/\/?$/, "/");
@@ -569,6 +888,16 @@
         }
       },
       {
+        name: PLUGIN_ID + ".cleanup",
+        description: "Git + Vue Studio: 清除本插件安装的内容",
+        exec: function () {
+          self.state.tab = "maintenance";
+          self.open();
+          self.previewCleanup(!!self.state.form.removeToolchain);
+          return true;
+        }
+      },
+      {
         name: PLUGIN_ID + ".browser",
         description: "Git + Vue Studio: 打开浏览器",
         bindKey: { win: "Ctrl-Alt-B", mac: "Command-Alt-B" },
@@ -606,22 +935,33 @@
     if (this.root && typeof this.root.addEventListener === "function") {
       this.onClick = this.onClick.bind(this);
       this.onField = this.onField.bind(this);
+      this.onToggle = this.onToggle.bind(this);
       this.root.addEventListener("click", this.onClick);
       this.root.addEventListener("input", this.onField);
       this.root.addEventListener("change", this.onField);
+      this.root.addEventListener("toggle", this.onToggle, true);
       this.cleanup.push(function () {
         self.root.removeEventListener("click", self.onClick);
         self.root.removeEventListener("input", self.onField);
         self.root.removeEventListener("change", self.onField);
+        self.root.removeEventListener("toggle", self.onToggle, true);
       });
     }
 
     this.secrets.get(TOKEN_KEY).then(function (token) {
       self.state.tokenMask = maskSecret(token);
-      self.state.env.detail = "尚未检查，请在概览页手动检测或安装依赖";
-      self.state.capsText = "尚未检测";
-      self.render();
     }).catch(function () {
+      /* token is optional */
+    }).then(function () {
+      self.loadJournal();
+      self.render();
+      /* Quiet startup self-check: the UI stays "unknown" (no warning) while it
+       * runs, and the result is cached for 10 minutes. */
+      return self.ensureEnvironment(false);
+    }).then(function () {
+      self.render();
+    }).catch(function (error) {
+      self.logLine("[环境] 启动自检未完成：" + (error && error.message ? error.message : error));
       self.render();
     });
   };
@@ -629,7 +969,7 @@
   AcodePlugin.prototype.destroy = function () {
     var self = this;
     var executor = this.executor();
-    ["devUuid", "staticUuid", "runUuid"].forEach(function (key) {
+    ["devUuid", "staticUuid", "runUuid", "installUuid"].forEach(function (key) {
       var uuid = self.state[key];
       if (uuid && executor && typeof executor.stop === "function") {
         try {
@@ -714,7 +1054,7 @@
         this.acode.addIcon(
           SIDEBAR_ICON_NAME,
           "data:image/svg+xml;utf8," + encodeURIComponent(SIDEBAR_ICON_SVG),
-          { monochrome: true }
+          true
         );
       } catch (error) {
         /* icon is optional */
@@ -754,7 +1094,15 @@
     container.addEventListener("input", this.onSidebarField);
     container.addEventListener("change", this.onSidebarField);
     this.renderSidebar();
-    this.refreshGit();
+    var self2 = this;
+    this.ensureReady().then(function (ready) {
+      if (ready) {
+        self2.refreshGit();
+      } else {
+        self2.logLine("[Git] " + (self2.state.env.detail || "环境未就绪") + "（点「概览 → 检测环境」重试）");
+        self2.renderSidebar();
+      }
+    });
   };
 
   AcodePlugin.prototype.unmountSidebar = function () {
@@ -782,6 +1130,7 @@
     var self = this;
     var handlers = {
       refresh: function () { return self.refreshGit(); },
+      fixEnv: function () { return self.detect(false); },
       localCommit: function () { return self.localCommit(); },
       push: function () { return self.sidebarPush(); },
       pull: function () { return self.sidebarPull(); },
@@ -805,7 +1154,6 @@
   AcodePlugin.prototype.renderSidebar = function () {
     var container = this.state.sidebarContainer;
     if (!container || typeof container.innerHTML === "undefined") return;
-    var self = this;
     var files = this.state.changed.length
       ? this.state.changed.map(function (item) {
           var safe = escapeHtml(item.path);
@@ -818,11 +1166,24 @@
           );
         }).join("")
       : '<div class="ags-empty">工作区干净，没有改动</div>';
+    var env = this.state.env;
+    var envLine = env.status === "blocked"
+      ? '<div class="ags-env">命令行环境不可用 · ' +
+        '<button type="button" data-saction="fixEnv">修复</button></div>'
+      : env.level === "warn"
+        ? '<div class="ags-env warn">缺少 ' + escapeHtml((env.missing || []).join(" / ")) +
+          " · 到主面板安装工具链</div>"
+        : "";
     container.innerHTML =
       '<div class="ags">' +
       '<div class="ags-head"><strong>源代码管理</strong>' +
       '<button type="button" data-saction="refresh">刷新</button></div>' +
-      '<div class="ags-branch">分支 <b>' + escapeHtml(this.state.branch || "未知") + "</b></div>" +
+      envLine +
+      '<div class="ags-meta">' +
+      '<span class="ags-chip">' + escapeHtml(this.state.branch || "未知分支") + "</span>" +
+      '<span class="ags-chip">' + this.state.changed.length + " 处改动</span>" +
+      (this.state.runUuid ? '<span class="ags-chip run">运行中</span>' : "") +
+      "</div>" +
       '<textarea class="ags-msg" data-sfield="commitMessage" placeholder="提交说明（留空自动生成）">' +
       escapeHtml(this.state.form.commitMessage || "") + "</textarea>" +
       '<div class="ags-actions">' +
@@ -845,21 +1206,28 @@
       style = document.createElement("style");
       style.className = "ags-style";
       style.textContent = [
-        ".agv-sidebar{padding:8px;font-size:13px;line-height:1.5}",
-        ".ags-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}",
-        ".ags-head button,.ags-actions button,.ags-file button{padding:5px 8px;border:1px solid rgba(127,127,127,.35);border-radius:7px;background:transparent;color:inherit;font-size:12px}",
-        ".ags-branch{margin-bottom:6px;opacity:.8;word-break:break-all}",
-        ".ags-msg{width:100%;box-sizing:border-box;min-height:48px;padding:6px;border:1px solid rgba(127,127,127,.35);border-radius:8px;background:transparent;color:inherit;font-family:inherit}",
-        ".ags-actions{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}",
-        ".ags-section-title{margin:8px 0 4px;font-weight:500;opacity:.8}",
-        ".ags-file{display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid rgba(127,127,127,.15)}",
-        ".ags-path{flex:1;cursor:pointer;word-break:break-all}",
-        ".ags-badge{min-width:18px;text-align:center;border-radius:4px;font-size:11px;padding:1px 3px;background:rgba(127,127,127,.2)}",
-        ".ags-badge.s-M{background:#FAEEDA;color:#854F0B}",
-        ".ags-badge.s-A{background:#EAF3DE;color:#3B6D11}",
-        ".ags-badge.s-D,.ags-badge.s-?{background:#FCEBEB;color:#A32D2D}",
-        ".ags-empty{padding:8px;opacity:.65;font-size:12px}",
-        ".ags-log{max-height:150px;overflow:auto;padding:6px;border-radius:8px;background:rgba(127,127,127,.1);font-size:11px;white-space:pre-wrap;word-break:break-all}"
+        ".agv-sidebar{padding:8px 9px;font-size:13px;line-height:1.5;color:var(--text-color,inherit);font-family:system-ui,-apple-system,sans-serif}",
+        ".ags *{box-sizing:border-box}",
+        ".ags-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px}",
+        ".ags button{border:1px solid var(--border-color,rgba(127,127,127,.32));background:transparent;color:inherit;border-radius:999px;padding:5px 10px;font-size:12px;cursor:pointer}",
+        ".ags button:hover{background:rgba(127,127,127,.12)}",
+        ".ags-meta{display:flex;flex-wrap:wrap;gap:5px;margin:0 0 8px}",
+        ".ags-chip{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border-color,rgba(127,127,127,.32));opacity:.85;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+        ".ags-chip.run{border-color:rgba(46,158,107,.55);color:#2E9E6B}",
+        ".ags-env{margin:0 0 8px;padding:6px 8px;border-radius:9px;font-size:11.5px;border:1px solid rgba(203,81,80,.45);background:rgba(203,81,80,.10)}",
+        ".ags-env.warn{border-color:rgba(192,138,46,.45);background:rgba(192,138,46,.10)}",
+        ".ags-env button{margin-left:6px;padding:2px 8px;font-size:11px}",
+        ".ags-msg{width:100%;min-height:52px;padding:7px 8px;border:1px solid var(--border-color,rgba(127,127,127,.32));border-radius:10px;background:transparent;color:inherit;font-family:inherit;font-size:12.5px;resize:vertical}",
+        ".ags-actions{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0}",
+        ".ags-section-title{margin:10px 0 4px;font-weight:600;font-size:12px;opacity:.75}",
+        ".ags-file{display:flex;align-items:center;gap:6px;padding:5px 0;border-bottom:1px solid rgba(127,127,127,.14)}",
+        ".ags-path{flex:1;min-width:0;cursor:pointer;word-break:break-all;font-size:12px}",
+        ".ags-badge{flex:0 0 auto;min-width:16px;text-align:center;border-radius:5px;font-size:10.5px;padding:1px 4px;background:rgba(127,127,127,.2)}",
+        ".ags-badge.s-M{background:rgba(192,138,46,.20);color:#C08A2E}",
+        ".ags-badge.s-A{background:rgba(46,158,107,.20);color:#2E9E6B}",
+        ".ags-badge.s-D,.ags-badge.s-?{background:rgba(203,81,80,.20);color:#CB5150}",
+        ".ags-empty{padding:8px 2px;opacity:.6;font-size:12px}",
+        ".ags-log{max-height:150px;overflow:auto;margin:6px 0 0;padding:8px;border-radius:9px;background:rgba(127,127,127,.12);font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all}"
       ].join("\n");
       container.appendChild(style);
     }
@@ -883,17 +1251,23 @@
 
   AcodePlugin.prototype.localCommit = function () {
     var self = this;
-    var message = String(this.state.form.commitMessage || "").trim() ||
-      "chore: mobile sync " + new Date().toISOString();
+    var message = String(this.state.form.commitMessage || '').trim() ||
+      'chore: mobile sync ' + new Date().toISOString();
     return this.withBusy(function () {
       return self.requireRepo().then(function () {
-        return self.git("add -A");
-      }).then(function () {
-        return self.git("commit -m " + shq(message));
-      }).then(function (output) {
-        self.state.form.commitMessage = "";
-        self.logLine("[Git] 已提交到本地：" + String(output || "").trim().split("\n")[0]);
-        return self.refreshGit();
+        return self.git('-c core.quotePath=false status --porcelain=v1');
+      }).then(function (status) {
+        if (!String(status || '').trim()) {
+          self.logLine('[Git] 没有需要提交的改动');
+          return self.refreshGit();
+        }
+        return self.git('add -A').then(function () {
+          return self.git('commit -m ' + shq(message));
+        }).then(function (output) {
+          self.state.form.commitMessage = '';
+          self.logLine('[Git] 已提交到本地：' + String(output || '').trim().split(String.fromCharCode(10))[0]);
+          return self.refreshGit();
+        });
       });
     });
   };
@@ -932,13 +1306,13 @@
       }
       var chain;
       if (item && item.status === "?") {
-        chain = self.run("cat " + shq(full));
+        chain = self.run("head -c 200000 " + shq(full) + " 2>/dev/null || cat " + shq(full));
       } else {
         chain = self.git("diff --no-color -- " + shq(path)).then(function (unstaged) {
           return self.git("diff --cached --no-color -- " + shq(path)).then(function (staged) {
             var text = String(staged || "") || String(unstaged || "");
             if (text.trim()) return { diff: text, added: false };
-            if (item && item.status === "A") return self.run("cat " + shq(full)).then(function (content) {
+            if (item && item.status === "A") return self.run("head -c 200000 " + shq(full) + " 2>/dev/null || cat " + shq(full)).then(function (content) {
               return { diff: content, added: true };
             });
             return { diff: "", added: false };
@@ -1009,7 +1383,7 @@
   };
 
   AcodePlugin.prototype.useAlpine = function () {
-    return !!(this.state.env && this.state.env.ready && this.config.alpine !== false);
+    return this.config.alpine !== false && this.state.env.mode === "alpine";
   };
 
   AcodePlugin.prototype.run = function (command) {
@@ -1076,133 +1450,253 @@
 
   /* ---------- environment ---------- */
 
-  AcodePlugin.prototype.ensureEnvironment = function (force) {
-    if (this._envPromise && !force) return this._envPromise;
+  /* The plugin must never gate the UI on a value it has not measured yet.
+   * `state.env.status` is a small state machine:
+   *   unknown  -> nothing measured, no warning shown
+   *   checking -> a probe is running
+   *   ready    -> git+node+npm usable (mode tells which shell)
+   *   partial  -> some tools missing, still usable for git
+   *   blocked  -> commands cannot run at all
+   */
+  AcodePlugin.prototype.readEnvCache = function () {
+    try {
+      if (typeof localStorage === "undefined") return null;
+      var raw = localStorage.getItem(ENV_CACHE_KEY);
+      if (!raw) return null;
+      var data = JSON.parse(raw);
+      if (!data || typeof data !== "object" || !data.caps) return null;
+      if (!data.checkedAt || Date.now() - Number(data.checkedAt) > ENV_CACHE_TTL) return null;
+      return data;
+    } catch (error) {
+      return null;
+    }
+  };
+
+  AcodePlugin.prototype.writeEnvCache = function () {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.setItem(ENV_CACHE_KEY, JSON.stringify({
+        checkedAt: this.state.env.checkedAt || Date.now(),
+        mode: this.state.env.mode || "",
+        installed: !!this.state.env.installed,
+        caps: this.state.caps || null
+      }));
+    } catch (error) {
+      /* cache is best effort */
+    }
+  };
+
+  AcodePlugin.prototype.terminalInstalled = function () {
+    var terminal = typeof globalThis !== "undefined" ? globalThis.Terminal : null;
+    if (!terminal || typeof terminal.isInstalled !== "function") return Promise.resolve(true);
+    return Promise.resolve().then(function () {
+      return terminal.isInstalled();
+    }).catch(function () {
+      return true;
+    });
+  };
+
+  AcodePlugin.prototype.setEnvState = function (patch) {
+    var env = this.state.env;
+    Object.keys(patch || {}).forEach(function (key) {
+      env[key] = patch[key];
+    });
+    var summary = summarizeEnvironment({
+      caps: this.state.caps,
+      mode: env.mode,
+      terminalInstalled: env.terminalInstalled
+    });
+    if (summary.level !== "unknown") {
+      env.level = summary.level;
+      env.headline = summary.headline;
+      env.detail = summary.detail;
+      env.missing = summary.missing;
+      env.ready = summary.level === "ok" || summary.level === "warn";
+    }
+    return summary;
+  };
+
+  AcodePlugin.prototype.probeCapabilities = function (mode) {
     var self = this;
     var executor = this.executor();
-    var terminal = typeof globalThis !== "undefined" ? globalThis.Terminal : null;
-    var check = terminal && typeof terminal.isInstalled === "function"
-      ? terminal.isInstalled()
-      : Promise.resolve(true);
+    var names = ["git", "node", "npm", "python3", "busybox"];
+    var command = names.map(function (name) {
+      return "command -v " + name + " >/dev/null 2>&1 && echo " + name + "=1 || echo " + name + "=0";
+    }).join("; ");
 
-    this._envPromise = check.catch(function () { return true; }).then(function (installed) {
-      self.state.env.installed = !!installed;
-      if (!installed) {
-        self.state.env.ready = false;
-        self.state.env.mode = "android";
-        self.state.env.detail = "Alpine 未安装：请先在 Acode 中打开一次终端完成初始化";
-        self.logLine("[环境] " + self.state.env.detail);
-        return false;
-      }
-      if (!executor || typeof executor.execute !== "function") {
-        self.state.env.ready = false;
-        self.state.env.detail = "Acode Executor 不可用";
-        self.logLine("[环境] " + self.state.env.detail);
-        return false;
-      }
-      self.logLine("[环境] 读取 Alpine 初始化脚本，检查符号链接...");
-      return executor.execute('cat "$PREFIX/init-sandbox.sh"', false).then(function (text) {
-        var pairs = parseSymlinkPairs(text);
-        if (!pairs.length) {
-          self.state.env.ready = true;
-          self.state.env.mode = "alpine";
-          self.state.env.detail = "Alpine 脚本无符号链接冲突";
-          self.logLine("[环境] " + self.state.env.detail);
-          return true;
+    function attempt(alpine) {
+      return Promise.resolve().then(function () {
+        return executor.execute(command, alpine);
+      }).then(function (text) {
+        return parseCapabilities(text);
+      }).catch(function (error) {
+        self.logLine("[探测] " + (alpine ? "Alpine" : "Android") + " 执行失败：" +
+          (error && error.message ? error.message : error));
+        return null;
+      });
+    }
+
+    return attempt(mode === "alpine").then(function (caps) {
+      if (!caps) return { caps: parseCapabilities(""), mode: mode };
+      if (mode !== "alpine") return { caps: caps, mode: mode };
+      var hasTool = caps.git || caps.node;
+      if (hasTool) return { caps: caps, mode: mode };
+      return attempt(false).then(function (fallback) {
+        if (fallback && (fallback.git || fallback.node)) {
+          self.logLine("[探测] Alpine 里没有 git/node，降级到 Android 环境");
+          return { caps: fallback, mode: "android" };
         }
-        self.logLine("[环境] 初始化脚本含 " + pairs.length + " 个符号链接，正在校验并重建");
-        var results = [];
-        return pairs.reduce(function (chain, pair) {
+        return { caps: caps, mode: mode };
+      });
+    });
+  };
+
+  /* Rebuild only the symlinks that Acode's own init-sandbox.sh declares and that
+   * are actually missing. Never remove anything: a plain file in the way is a
+   * conflict for the user to look at, not ours to delete. */
+  AcodePlugin.prototype.repairSandboxLinks = function (stats) {
+    var self = this;
+    var executor = this.executor();
+    return Promise.resolve().then(function () {
+      return executor.execute('cat "$PREFIX/init-sandbox.sh"', false);
+    }).catch(function (error) {
+      self.logLine("[环境] 读不到 Alpine 初始化脚本：" + (error && error.message ? error.message : error));
+      return "";
+    }).then(function (text) {
+      var pairs = parseSymlinkPairs(text);
+      if (!pairs.length) return stats;
+      self.logLine("[环境] 初始化脚本声明 " + pairs.length + " 个符号链接，开始校验");
+      return Promise.resolve().then(function () {
+        return executor.execute(symlinkProbeCommand(pairs), false);
+      }).then(function (probe) {
+        var plan = planSymlinkRepairs(pairs, probe);
+        var commands = repairCommands(plan);
+        var created = 0;
+        var conflicts = 0;
+        plan.forEach(function (item) {
+          if (item.action === "ok") stats.ok += 1;
+          if (item.action === "conflict" || item.action === "unknown") conflicts += 1;
+        });
+        return commands.reduce(function (chain, command) {
           return chain.then(function () {
-            var command = "rm -f " + pair[1] + " && ln -s " + pair[0] + " " + pair[1];
-            return executor.execute(command, false).then(function () { results.push(true); }).catch(function (error) {
-              self.logLine("[环境] 链接重建失败 " + pair[1] + " → " +
-                (error && error.message ? error.message : error));
-              results.push(false);
+            return Promise.resolve().then(function () {
+              return executor.execute(command, false);
+            }).then(function () {
+              created += 1;
+            }).catch(function (error) {
+              conflicts += 1;
+              self.logLine("[环境] 链接创建失败：" + command + " → " + (error && error.message ? error.message : error));
             });
           });
         }, Promise.resolve()).then(function () {
-          var failed = results.filter(function (value) { return !value; }).length;
-          self.state.env.ready = failed === 0;
-          self.state.env.mode = failed === 0 ? "alpine" : "android";
-          self.state.env.detail = failed === 0
-            ? "Alpine 环境就绪（" + pairs.length + " 个链接已校验）"
-            : failed + " 个符号链接重建失败，已降级到 Android 环境";
-          self.logLine("[环境] " + self.state.env.detail);
-          return self.state.env.ready;
+          stats.created += created;
+          stats.conflict += conflicts;
+          self.logLine("[环境] 链接校验完成：已存在 " + stats.ok + "，新建 " + created +
+            (conflicts ? "，跳过 " + conflicts : ""));
+          return stats;
         });
-      }).catch(function (error) {
-        self.state.env.ready = false;
-        self.state.env.mode = "android";
-        self.state.env.detail = "读取初始化脚本失败：" + (error && error.message ? error.message : error);
-        self.logLine("[环境] " + self.state.env.detail);
-        return false;
       });
     });
+  };
+
+  AcodePlugin.prototype.ensureEnvironment = function (force) {
+    var self = this;
+    if (!force && this._envPromise) return this._envPromise;
+    if (!force && (this.state.env.ready || this.state.env.status === "checking")) {
+      return Promise.resolve(this.state.env.ready);
+    }
+    if (!force) {
+      var cached = this.readEnvCache();
+      if (cached) {
+        this.state.caps = cached.caps;
+        this.state.capsMode = cached.mode || "";
+        this.state.capsText = capabilityText(cached.caps, cached.mode);
+        this.setEnvState({
+          status: cached.caps.git ? "ready" : cached.caps.node ? "partial" : "blocked",
+          installed: !!cached.installed,
+          terminalInstalled: !!cached.installed,
+          mode: cached.mode || "",
+          checkedAt: Number(cached.checkedAt) || 0
+        });
+        this.logLine("[环境] 复用 " + Math.round((Date.now() - cached.checkedAt) / 60000) +
+          " 分钟前的检测结果（「概览」页可强制重测）");
+        return Promise.resolve(this.state.env.ready);
+      }
+    }
+
+    this.setEnvState({ status: "checking", detail: "正在检测环境…" });
+    var executor = this.executor();
+    var links = { ok: 0, created: 0, conflict: 0 };
+
+    this._envPromise = this.terminalInstalled().then(function (installed) {
+      self.state.env.installed = !!installed;
+      self.state.env.terminalInstalled = !!installed;
+      if (!executor || typeof executor.execute !== "function") {
+        self.state.caps = null;
+        self.setEnvState({
+          status: "blocked",
+          mode: "",
+          detail: "Acode Executor 不可用：请确认已安装终端组件，或升级 Acode"
+        });
+        return false;
+      }
+      var mode = installed && self.config.alpine !== false ? "alpine" : "android";
+      var prepare = mode === "alpine" ? self.repairSandboxLinks(links) : Promise.resolve(links);
+      return prepare.then(function () {
+        return self.probeCapabilities(mode);
+      }).then(function (result) {
+        self.state.caps = result.caps;
+        self.state.capsMode = result.mode;
+        self.state.capsText = capabilityText(result.caps, result.mode);
+        self.setEnvState({
+          status: result.caps.git ? "ready" : result.caps.node ? "partial" : "blocked",
+          mode: result.mode,
+          links: links,
+          checkedAt: Date.now()
+        });
+        self.writeEnvCache();
+        self.logLine("[环境] " + self.state.env.headline + " · " + self.state.env.detail);
+        if (links.created) self.logLine("[环境] 已补建 " + links.created + " 个符号链接");
+        if (links.conflict) self.logLine("[环境] " + links.conflict + " 个链接被普通文件占用，已跳过（未删除任何文件）");
+        return self.state.env.ready;
+      });
+    }).catch(function (error) {
+      self.state.caps = null;
+      self.setEnvState({
+        status: "blocked",
+        detail: "环境检测失败：" + (error && error.message ? error.message : error)
+      });
+      self.logLine("[环境] " + self.state.env.detail);
+      return false;
+    });
+
     return this._envPromise;
   };
 
-  /* ---------- capability & toolchain ---------- */
+  /* Called by every command path so the first real action self-heals instead of
+   * telling the user to go press a button in another tab. */
+  AcodePlugin.prototype.ensureReady = function () {
+    if (this.state.env.ready) return Promise.resolve(true);
+    if (this.state.env.status === "checking" && this._envPromise) return this._envPromise;
+    return this.ensureEnvironment(false);
+  };
 
   AcodePlugin.prototype.detect = function (announce) {
     var self = this;
     return this.withBusy(function () {
-      self.logLine("> 检测工具链...");
-      var names = ["git", "node", "npm", "python3", "busybox"];
-      var commands = binaryProbeCommands(names);
-      var terminal = typeof globalThis !== "undefined" ? globalThis.Terminal : null;
-      var check = terminal && typeof terminal.isInstalled === "function"
-        ? terminal.isInstalled()
-        : Promise.resolve(true);
-
-      function probe(alpine) {
-        return Promise.all(commands.map(function (command) {
-          return self.runWith(command, alpine).then(function () {
-            return "1";
-          }).catch(function (error) {
-            self.logLine("[探测失败] " + (alpine ? "Alpine" : "Android") + " " + command +
-              " → " + (error && error.message ? error.message : error));
-            return "0";
-          });
-        }));
-      }
-
-      return check.catch(function () { return true; }).then(function (installed) {
-        if (!installed) {
-          self.logLine("[环境] Alpine 尚未安装。请先打开 Acode 终端完成初始化，再点「一键安装工具链」。");
-        }
-        var preferAlpine = installed && self.config.alpine !== false;
-        return probe(preferAlpine).then(function (values) {
-          if (preferAlpine && values.every(function (value) { return value === "0"; })) {
-            self.logLine("[环境] Alpine 探测全部失败，改用 Android 环境复核。");
-            return probe(false).then(function (fallback) {
-              return { values: fallback, mode: "android" };
-            });
-          }
-          return { values: values, mode: preferAlpine ? "alpine" : "android" };
-        });
-      }).then(function (result) {
-        var output = names.map(function (name, index) {
-          return name + "=" + result.values[index];
-        }).join("\n");
-        self.state.caps = parseCapabilities(output);
-        self.state.capsMode = result.mode;
-        var caps = self.state.caps;
-        self.state.capsText =
-          "环境 " + result.mode +
-          " · git " + (caps.git ? "就绪" : "缺失") +
-          " · node " + (caps.node ? "就绪" : "缺失") +
-          " · npm " + (caps.npm ? "就绪" : "缺失") +
-          " · python3 " + (caps.python3 ? "就绪" : "缺失");
-        self.logLine("[环境] " + self.state.capsText);
-        if (announce && self.acode.pushNotification) {
-          self.acode.pushNotification("环境检测完成", self.state.capsText, {
-            type: caps.git && caps.node && caps.npm ? "success" : "warning"
+      return self.ensureEnvironment(true).then(function (ready) {
+        if (announce && self.acode && typeof self.acode.pushNotification === "function") {
+          self.acode.pushNotification("环境检测完成", self.state.env.headline + " · " + self.state.env.detail, {
+            type: self.state.env.level === "ok" ? "success" : "warning"
           });
         }
+        self.render();
+        return ready;
       });
     });
   };
+
+  /* ---------- capability & toolchain ---------- */
 
   AcodePlugin.prototype.installTools = function () {
     var self = this;
@@ -1211,23 +1705,316 @@
       if (!executor || typeof executor.start !== "function") {
         throw new Error("Acode Executor 不可用：无法安装工具链");
       }
-      self.logLine("> 先校验环境，再安装 Alpine 工具链");
-      return self.ensureEnvironment(true).then(function (ready) {
-        if (!ready) throw new Error("环境未就绪：" + self.state.env.detail);
-        self.logLine("> apk update && apk add --no-cache git nodejs npm python3");
-        return executor.start("apk update && apk add --no-cache git nodejs npm python3", function (type, data) {
-          if (type === "exit") {
-            self.logLine("[安装结束] 退出码 " + data);
-            return;
+      return self.ensureEnvironment(true).then(function () {
+        if (self.state.env.mode !== "alpine") {
+          throw new Error("Alpine 终端尚未初始化：请先在 Acode 中打开一次终端完成初始化，再回来安装");
+        }
+        self.logLine("> 先读取已安装的包，避免把原本就有的当成自己装的");
+        return Promise.resolve().then(function () {
+          return executor.execute(apkPresenceCommand(TOOL_PACKAGES), self.useAlpine());
+        }).then(function (text) {
+          var presence = parseFlags(text);
+          var known = Object.keys(presence).length;
+          if (!known) {
+            throw new Error("无法确认工具链是否已安装，为避免误删已取消操作。请确认 apk 可用后重试");
           }
-          self.logLine(String(data));
-        }, true);
-      }).then(function (uuid) {
-        self.state.installUuid = uuid;
-        self.logLine("[提示] 安装进行中，完成后请再次点击「检测环境」");
+          var journal = recordApkSnapshot(self.readJournal(), presence);
+          var missing = TOOL_PACKAGES.filter(function (name) { return !presence[name]; });
+          TOOL_PACKAGES.forEach(function (name) {
+            if (presence[name]) return;
+            var entry = journal.apk[name] || { preexisting: false, installedByUs: false, at: "" };
+            entry.installedByUs = true;
+            journal.apk[name] = entry;
+          });
+          self.state.journal = journal;
+          self.writeJournal(journal);
+          if (!missing.length) {
+            self.logLine("[工具链] 已经全部安装，无需重复安装");
+            return null;
+          }
+          self.logLine("[工具链] 待安装：" + missing.join(" ") + "（已登记到安装台账，「维护」页可一键清除）");
+          return Promise.resolve().then(function () {
+            return executor.start(apkInstallCommand(missing), function (type, data) {
+              if (type === "exit") {
+                self.logLine("[工具链] apk 退出码 " + data + "，正在重新检测");
+                self.detect(false);
+                return;
+              }
+              self.logLine(String(data));
+            }, self.useAlpine());
+          }).then(function (uuid) {
+            self.state.installUuid = uuid;
+            self.logLine("[工具链] 安装进行中，完成后会自动重新检测");
+          });
+        });
       });
     });
   };
+
+  /* ---------- maintenance: install journal + one-click cleanup ---------- */
+
+  /* Acode has no uninstall hook, so the plugin ships its own removal routine.
+   * The rule is simple: we may only remove what we can prove we created.
+   * `state.journal` records every Alpine package we installed, and a package is
+   * always first probed with `apk info -e` so pre-existing tools are never
+   * touched. Everything else (projects, node_modules, other plugins) is kept. */
+
+  AcodePlugin.prototype.readJournal = function () {
+    try {
+      if (typeof localStorage === "undefined") return createJournal();
+      return normalizeJournal(JSON.parse(localStorage.getItem(JOURNAL_KEY) || "null"));
+    } catch (error) {
+      return createJournal();
+    }
+  };
+
+  AcodePlugin.prototype.writeJournal = function (journal) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(JOURNAL_KEY, JSON.stringify(normalizeJournal(journal)));
+      }
+    } catch (error) {
+      /* ignore */
+    }
+  };
+
+  AcodePlugin.prototype.loadJournal = function () {
+    var journal = this.readJournal();
+    this.state.journal = journal;
+    return journal;
+  };
+
+  AcodePlugin.prototype.cleanupPlan = function (removeToolchain) {
+    var plan = planCleanup(this.readJournal(), { removeToolchain: !!removeToolchain });
+    this.state.cleanup = {
+      plan: plan,
+      removeToolchain: !!removeToolchain,
+      armedAt: 0,
+      report: []
+    };
+    return plan;
+  };
+
+  /* Two-step confirmation without depending on Acode's dialog API: the first
+   * tap builds a dry-run plan, the second one inside 15 s executes it. */
+  /* "生成清理计划" only ever previews; it arms the confirm button for 15 s. */
+  AcodePlugin.prototype.previewCleanup = function (removeToolchain) {
+    var plan = this.cleanupPlan(removeToolchain);
+    this.state.cleanup.armedAt = Date.now();
+    this.logLine("[维护] 已生成清理计划，确认无误后在 15 秒内点「确认清除」");
+    this.render();
+    return plan;
+  };
+
+  AcodePlugin.prototype.armCleanup = function (removeToolchain) {
+    var current = this.state.cleanup;
+    var wanted = !!removeToolchain;
+    var fresh = !!(current && current.armedAt && Date.now() - current.armedAt < 15000 &&
+      current.removeToolchain === wanted);
+    if (fresh) return this.runCleanup();
+    this.previewCleanup(wanted);
+    return Promise.resolve(this.state.cleanup.plan);
+  };
+
+  AcodePlugin.prototype.runCleanup = function () {
+    var self = this;
+    var cleanup = this.state.cleanup;
+    if (!cleanup) return Promise.resolve(null);
+    var plan = cleanup.plan;
+    var executor = this.executor();
+    var journalBackup = this.readJournal();
+    var report = [];
+    var failed = 0;
+
+    function note(message) {
+      report.push(message);
+      self.logLine(message);
+    }
+
+    var order = { processes: 1, registrations: 2, secrets: 3, apk: 4, files: 5, storage: 9 };
+    var steps = plan.steps.slice().sort(function (a, b) {
+      return (order[a.id] || 6) - (order[b.id] || 6);
+    });
+
+    return this.withBusy(function () {
+      return steps.reduce(function (chain, step) {
+        return chain.then(function () {
+          if (step.id === "processes") {
+            var uuids = ["runUuid", "devUuid", "staticUuid", "installUuid"].map(function (key) {
+              return self.state[key];
+            }).filter(Boolean);
+            self.state.runUuid = "";
+            self.state.devUuid = "";
+            self.state.staticUuid = "";
+            self.state.installUuid = "";
+            if (!uuids.length) {
+              note("· 没有正在运行的后台进程");
+              return null;
+            }
+            if (!executor || typeof executor.stop !== "function") {
+              failed += 1;
+              note("· 无法停止进程：Executor 不可用");
+              return null;
+            }
+            return uuids.reduce(function (inner, uuid) {
+              return inner.then(function () {
+                return Promise.resolve().then(function () {
+                  return executor.stop(uuid);
+                }).then(function () {
+                  note("· 已停止进程 " + uuid);
+                }).catch(function () {
+                  note("· 进程 " + uuid + " 已退出（忽略）");
+                });
+              });
+            }, Promise.resolve());
+          }
+
+          if (step.id === "registrations") {
+            try {
+              var sidebarApps = self.acode.require("sidebarApps");
+              if (sidebarApps && typeof sidebarApps.remove === "function") {
+                sidebarApps.remove(PLUGIN_ID + ".sidebar");
+                note("· 侧栏应用已注销");
+              }
+            } catch (error) {
+              /* already gone */
+            }
+            try {
+              var commands = self.acode.require("commands");
+              ["open", "sync", "run", "browser", "cleanup"].forEach(function (name) {
+                if (commands && typeof commands.removeCommand === "function") {
+                  commands.removeCommand(PLUGIN_ID + "." + name);
+                }
+              });
+              note("· 命令面板入口已注销");
+            } catch (error) {
+              /* already gone */
+            }
+            try {
+              self.acode.require("actionStack").remove(PLUGIN_ID);
+              note("· 返回键栈已清理");
+            } catch (error) {
+              /* already gone */
+            }
+            try {
+              if (typeof self.acode.removeIcon === "function") {
+                self.acode.removeIcon(SIDEBAR_ICON_NAME);
+                note("· 侧栏图标已注销");
+              }
+            } catch (error) {
+              /* icon API is optional */
+            }
+            ["webview", "diffView"].forEach(function (key) {
+              var view = self.state[key];
+              if (view && typeof view.destroy === "function") {
+                try {
+                  view.destroy();
+                } catch (error) {
+                  /* ignore */
+                }
+              }
+              self.state[key] = null;
+            });
+            self.state.shown = false;
+            return null;
+          }
+
+          if (step.id === "secrets") {
+            return Promise.resolve().then(function () {
+              return self.secrets.remove(TOKEN_KEY);
+            }).then(function () {
+              self.state.tokenMask = "未设置";
+              note("· GitHub Token 已删除");
+            }).catch(function (error) {
+              failed += 1;
+              note("· Token 删除失败：" + (error && error.message ? error.message : error));
+            });
+          }
+
+          if (step.id === "apk") {
+            if (!cleanup.removeToolchain) {
+              note("· 工具链保留（" + (step.packages || []).join(" ") + "）；需要时可勾选「连同工具链一起卸载」");
+              return null;
+            }
+            if (!executor || typeof executor.execute !== "function") {
+              failed += 1;
+              note("· 无法卸载工具链：Executor 不可用");
+              return null;
+            }
+            var command = apkRemoveCommand(step.packages);
+            if (!command) return null;
+            return Promise.resolve().then(function () {
+              return executor.execute(command, self.useAlpine());
+            }).then(function (output) {
+              var last = String(output || "").trim().split("\n").pop();
+              note("· 已卸载本插件安装的包：" + step.packages.join(" ") + (last ? "（" + last + "）" : ""));
+            }).catch(function (error) {
+              failed += 1;
+              note("· 卸载工具链失败：" + (error && error.message ? error.message : error) + "，可稍后重试");
+            });
+          }
+
+          if (step.id === "files") {
+            var paths = (step.paths || []).filter(function (path) {
+              return isSafeRemovalPath(path);
+            });
+            if (!paths.length) {
+              note("· 没有需要删除的插件目录");
+              return null;
+            }
+            if (!executor || typeof executor.execute !== "function") {
+              failed += 1;
+              note("· 无法删除插件目录：Executor 不可用");
+              return null;
+            }
+            return paths.reduce(function (inner, path) {
+              return inner.then(function () {
+                return Promise.resolve().then(function () {
+                  return executor.execute("rm -rf " + shq(path), self.useAlpine());
+                }).then(function () {
+                  note("· 已删除插件目录 " + path);
+                }).catch(function (error) {
+                  failed += 1;
+                  note("· 删除失败 " + path + "：" + (error && error.message ? error.message : error));
+                });
+              });
+            }, Promise.resolve());
+          }
+
+          if (step.id === "storage") {
+            var removed = 0;
+            (step.keys || []).forEach(function (key) {
+              try {
+                if (typeof localStorage !== "undefined") {
+                  localStorage.removeItem(key);
+                  removed += 1;
+                }
+              } catch (error) {
+                /* ignore */
+              }
+            });
+            note("· 已删除 " + removed + " 项本地配置与台账");
+            return null;
+          }
+          return null;
+        });
+      }, Promise.resolve()).then(function () {
+        if (failed) {
+          self.writeJournal(journalBackup);
+          note("[维护] " + failed + " 步未完成，安装台账已保留，可直接再次清理重试");
+        } else {
+          note("[维护] 清理完成，插件未留下可追踪的残留");
+        }
+        cleanup.report = report;
+        cleanup.armedAt = 0;
+        self.state.log = "";
+        self.render();
+        return report;
+      });
+    });
+  };
+
+  /* ---------- hook ordering ---------- */
 
   AcodePlugin.prototype.pickFolder = function () {
     var self = this;
@@ -1377,7 +2164,9 @@
           "mkdir -p " + shq(parent) + " && " +
           "if [ -e " + shq(target) + " ]; then echo '__EXISTS__'; else " +
           "git " + gitAuthConfig(token) + " clone " + shq(url) + " " + shq(target) + "; fi";
-        return self.run(command);
+        return self.requireTools(["git"]).then(function () {
+          return self.run(command);
+        });
       }).then(function (output) {
         if (String(output).indexOf("__EXISTS__") >= 0) {
           throw new Error("目标目录已存在：" + target + "，换一个目录或先手动删除");
@@ -1411,13 +2200,16 @@
   /* ---------- local git ---------- */
 
   AcodePlugin.prototype.gitCommand = function (argumentsText) {
-    if (!this.useAlpine()) {
-      throw new Error("Git 环境未就绪：" + (this.state.env.detail || "请先检测环境") +
-        "。请在概览页点「检测环境」或「修复环境」。");
-    }
-    var dir = normalizePath(this.state.form.projectDir) || this.config.projectDir;
-    return this.secrets.get(TOKEN_KEY).then(function (token) {
-      return "cd " + shq(dir) + " && git " + gitAuthConfig(token) + " " + argumentsText;
+    var self = this;
+    return this.ensureReady().then(function (ready) {
+      if (!ready) {
+        throw new Error("Git 不可用：" + (self.state.env.detail || "请先点「检测环境」") +
+          "。可在「概览」页点「修复环境 / 安装工具链」。");
+      }
+      var dir = normalizePath(self.state.form.projectDir) || self.config.projectDir;
+      return self.secrets.get(TOKEN_KEY).then(function (token) {
+        return "cd " + shq(dir) + " && git " + gitAuthConfig(token) + " " + argumentsText;
+      });
     });
   };
 
@@ -1462,7 +2254,9 @@
       var command =
         "mkdir -p " + shq(dir) + " && cd " + shq(dir) + " && " +
         "if [ -d .git ]; then echo '__INITIALIZED__'; else git init && git symbolic-ref HEAD refs/heads/main; fi";
-      return self.run(command).then(function (output) {
+      return self.requireTools(["git"]).then(function () {
+        return self.run(command);
+      }).then(function (output) {
         if (String(output).indexOf("__INITIALIZED__") >= 0) {
           self.logLine("[Git] 该目录已经是 Git 仓库");
           return;
@@ -1500,16 +2294,25 @@
   AcodePlugin.prototype.commit = function () {
     var self = this;
     return this.withBusy(function () {
-      var message = String(self.state.form.commitMessage || "").trim();
-      if (!message) throw new Error("请填写提交说明");
+      var message = String(self.state.form.commitMessage || '').trim();
+      if (!message) throw new Error('请填写提交说明');
       return self.requireRepo().then(function () {
-        return self.git("add -A");
+        return self.git('-c core.quotePath=false status --porcelain=v1');
+      }).then(function (status) {
+        if (!String(status || '').trim()) {
+          self.logLine('[Git] 没有需要提交的改动');
+          return null;
+        }
+        return self.git('add -A').then(function () {
+          return self.git('commit -m ' + shq(message));
+        }).then(function (output) {
+          self.state.form.commitMessage = '';
+          self.logLine('[Git] 提交完成');
+          self.logLine(String(output || '').trim());
+          return null;
+        });
       }).then(function () {
-        return self.git("commit -m " + shq(message));
-      }).then(function (output) {
-        self.state.form.commitMessage = "";
-        self.logLine("[Git] 提交完成");
-        self.logLine(String(output || "").trim());
+        return self.refreshGit();
       });
     });
   };
@@ -1546,26 +2349,47 @@
 
   AcodePlugin.prototype.quickCommitPush = function () {
     var self = this;
-    var message = String(this.state.form.commitMessage || "").trim() || "mobile sync " + new Date().toISOString();
+    var message = String(this.state.form.commitMessage || '').trim() || 'mobile sync ' + new Date().toISOString();
     return this.withBusy(function () {
+      var branch = '';
       return self.requireRepo().then(function () {
-        return self.git("add -A");
-      }).then(function () {
-        return self.git("commit -m " + shq(message));
-      }).then(function (commitOutput) {
-        self.logLine("[Git] 提交完成：" + String(commitOutput || "").trim().split("\n")[0]);
-        return self.currentBranch();
-      }).then(function (branch) {
-        return self.git("pull --no-rebase origin " + shq(branch)).catch(function (error) {
-          self.logLine("[提示] pull 未完成：" + (error && error.message ? error.message : error));
+        return self.git('-c core.quotePath=false status --porcelain=v1');
+      }).then(function (status) {
+        if (!String(status || '').trim()) {
+          self.logLine('[Git] 没有需要提交的改动，直接同步');
+          return null;
+        }
+        return self.git('add -A').then(function () {
+          return self.git('commit -m ' + shq(message));
+        }).then(function (commitOutput) {
+          self.state.form.commitMessage = '';
+          self.logLine('[Git] 提交完成：' + String(commitOutput || '').trim().split(String.fromCharCode(10))[0]);
+          return null;
         });
       }).then(function () {
         return self.currentBranch();
-      }).then(function (branch) {
-        return self.git("push -u origin " + shq(branch));
-      }).then(function (output) {
-        self.logLine("[Git] 同步完成");
-        self.logLine(String(output || "").trim());
+      }).then(function (name) {
+        branch = name;
+        return self.git('remote get-url origin').catch(function () {
+          return '';
+        });
+      }).then(function (remote) {
+        if (!String(remote || '').trim()) {
+          self.logLine('[Git] 还没有绑定远程仓库，本次只做本地提交');
+          return null;
+        }
+        return self.git('pull --no-rebase origin ' + shq(branch)).catch(function (error) {
+          self.logLine('[提示] pull 未完成：' + (error && error.message ? error.message : error));
+          return null;
+        }).then(function () {
+          return self.git('push -u origin ' + shq(branch));
+        }).then(function (output) {
+          self.logLine('[Git] 同步完成');
+          self.logLine(String(output || '').trim());
+          return null;
+        });
+      }).then(function () {
+        return self.refreshGit();
       });
     });
   };
@@ -1644,17 +2468,34 @@
     });
   };
 
+  AcodePlugin.prototype.requireTools = function (names) {
+    var self = this;
+    return this.ensureReady().then(function (ready) {
+      var caps = self.state.caps || {};
+      var missing = (names || []).filter(function (name) {
+        return !caps[name];
+      });
+      if (!ready || missing.length) {
+        throw new Error("需要先安装工具链：" + (missing.join(" / ") || "git") +
+          "。到「概览」页点「一键安装工具链」。");
+      }
+      return true;
+    });
+  };
+
   AcodePlugin.prototype.npmInstall = function () {
     var self = this;
     return this.withBusy(function () {
       var dir = normalizePath(self.state.form.projectDir) || self.config.projectDir;
-      self.logLine("> npm install（" + dir + "）");
-      return self.start("cd " + shq(dir) + " && npm install", function (type, data) {
-        if (type === "exit") {
-          self.logLine("[npm install] 退出码 " + data);
-          return;
-        }
-        self.logLine(String(data));
+      return self.requireTools(["node", "npm"]).then(function () {
+        self.logLine("> npm install --no-fund --no-audit（" + dir + "）");
+        return self.start("cd " + shq(dir) + " && npm install --no-fund --no-audit", function (type, data) {
+          if (type === "exit") {
+            self.logLine("[npm install] 退出码 " + data);
+            return;
+          }
+          self.logLine(String(data));
+        });
       }).then(function (uuid) {
         self.state.installUuid = uuid;
       });
@@ -1667,20 +2508,28 @@
       if (self.state.devUuid) throw new Error("开发服务器已在运行，请先停止");
       var dir = normalizePath(self.state.form.projectDir) || self.config.projectDir;
       var port = parsePort(self.state.form.port, self.config.port);
-      self.config.port = port;
-      saveConfig(self.config);
-      self.logLine("> npm run dev -- --host 127.0.0.1 --port " + port);
-      return self.start(
-        "cd " + shq(dir) + " && npm run dev -- --host 127.0.0.1 --port " + port + " --strictPort",
-        function (type, data) {
-          if (type === "exit") {
-            self.state.devUuid = "";
-            self.logLine("[Vite] 已退出，退出码 " + data);
-            return;
+      return self.requireTools(["node", "npm"]).then(function () {
+        self.config.port = port;
+        saveConfig(self.config);
+        self.logLine("> npm run dev -- --host 127.0.0.1 --port " + port);
+        return self.start(
+          "cd " + shq(dir) + " && npm run dev -- --host 127.0.0.1 --port " + port + " --strictPort",
+          function (type, data) {
+            if (type === "exit") {
+              self.state.devUuid = "";
+              self.logLine("[Vite] 已退出，退出码 " + data);
+              return;
+            }
+            var line = String(data);
+            var url = extractLocalUrl(line);
+            if (url && url !== self.state.form.browserUrl) {
+              self.state.form.browserUrl = url;
+              self.logLine("[自动识别] 本地地址 " + url);
+            }
+            self.logLine(line);
           }
-          self.logLine(String(data));
-        }
-      ).then(function (uuid) {
+        );
+      }).then(function (uuid) {
         self.state.devUuid = uuid;
         self.state.runUuid = uuid;
         self.state.runKind = "vite";
@@ -1708,13 +2557,15 @@
     var self = this;
     return this.withBusy(function () {
       var dir = normalizePath(self.state.form.projectDir) || self.config.projectDir;
-      self.logLine("> npm run build");
-      return self.start("cd " + shq(dir) + " && npm run build", function (type, data) {
-        if (type === "exit") {
-          self.logLine("[build] 退出码 " + data);
-          return;
-        }
-        self.logLine(String(data));
+      return self.requireTools(["node", "npm"]).then(function () {
+        self.logLine("> npm run build");
+        return self.start("cd " + shq(dir) + " && npm run build", function (type, data) {
+          if (type === "exit") {
+            self.logLine("[build] 退出码 " + data);
+            return;
+          }
+          self.logLine(String(data));
+        });
       });
     });
   };
@@ -1762,20 +2613,25 @@
       if (self.state.staticUuid) throw new Error("静态服务器已在运行，请先停止");
       var dir = normalizePath(self.state.form.projectDir) || self.config.projectDir;
       var port = parsePort(self.state.form.staticPort, self.config.staticPort);
-      self.config.staticPort = port;
-      saveConfig(self.config);
-      var caps = self.state.caps || { python3: false, busybox: false };
-      var command = caps.python3
-        ? "cd " + shq(dir) + " && python3 -m http.server " + port + " --bind 127.0.0.1"
-        : "cd " + shq(dir) + " && busybox httpd -f -p 127.0.0.1:" + port;
-      self.logLine("> " + command);
-      return self.start(command, function (type, data) {
-        if (type === "exit") {
-          self.state.staticUuid = "";
-          self.logLine("[静态服务] 已退出，退出码 " + data);
-          return;
+      return self.ensureReady().then(function (ready) {
+        var caps = self.state.caps || { python3: false, busybox: false };
+        if (!ready || (!caps.python3 && !caps.busybox)) {
+          throw new Error("静态预览需要 python3 或 busybox：到「概览」页安装工具链后重试");
         }
-        self.logLine(String(data));
+        self.config.staticPort = port;
+        saveConfig(self.config);
+        var command = caps.python3
+          ? "cd " + shq(dir) + " && python3 -m http.server " + port + " --bind 127.0.0.1"
+          : "cd " + shq(dir) + " && busybox httpd -f -p 127.0.0.1:" + port;
+        self.logLine("> " + command);
+        return self.start(command, function (type, data) {
+          if (type === "exit") {
+            self.state.staticUuid = "";
+            self.logLine("[静态服务] 已退出，退出码 " + data);
+            return;
+          }
+          self.logLine(String(data));
+        });
       }).then(function (uuid) {
         self.state.staticUuid = uuid;
         self.state.runUuid = uuid;
@@ -1852,10 +2708,17 @@
   AcodePlugin.prototype.smartRun = function () {
     var self = this;
     return this.withBusy(function () {
-      if (self.state.runUuid) {
-        self.logLine("[运行] 已有进程在运行，先停止再重新启动");
-      }
-      return self.detectProject().then(function (info) {
+      var stopFirst = self.state.runUuid
+        ? self.stopRun().catch(function () { return null; })
+        : Promise.resolve();
+      return stopFirst.then(function () {
+        return self.ensureReady();
+      }).then(function (ready) {
+        if (!ready) {
+          throw new Error("命令行环境不可用：" + (self.state.env.detail || "请先检测环境"));
+        }
+        return self.detectProject();
+      }).then(function (info) {
         if (info.kind === "unknown") {
           throw new Error("未找到 package.json 或 index.html，无法判断如何运行。请先把项目目录切到项目根目录");
         }
@@ -1963,9 +2826,12 @@
   AcodePlugin.prototype.previewVue = function () {
     var self = this;
     return this.withBusy(function () {
+      var port = parsePort(self.state.form.port, self.config.port);
       var start = self.state.devUuid ? Promise.resolve() : self.startDev();
       return start.then(function () {
-        return self.openBrowser("http://127.0.0.1:" + self.config.port, "Vite 预览");
+        return self.openBrowser("http://127.0.0.1:" + port, "Vite 预览");
+      }).then(function () {
+        self.logLine("[预览] 若页面白屏，说明 Vite 还在启动，点「刷新」即可");
       });
     });
   };
@@ -1973,9 +2839,10 @@
   AcodePlugin.prototype.previewStatic = function () {
     var self = this;
     return this.withBusy(function () {
+      var port = parsePort(self.state.form.staticPort, self.config.staticPort);
       var start = self.state.staticUuid ? Promise.resolve() : self.startStatic();
       return start.then(function () {
-        return self.openBrowser("http://127.0.0.1:" + self.config.staticPort, "静态预览");
+        return self.openBrowser("http://127.0.0.1:" + port, "静态预览");
       });
     });
   };
@@ -2017,6 +2884,14 @@
     }
   };
 
+  /* The log panel is a <details> element; remembering its open state keeps it
+   * from collapsing on every re-render. */
+  AcodePlugin.prototype.onToggle = function (event) {
+    var target = event && event.target;
+    if (!target || !target.classList || !target.classList.contains("agv-logbox")) return;
+    this.state.logOpen = !!target.open;
+  };
+
   AcodePlugin.prototype.onClick = function (event) {
     var button = event.target && event.target.closest ? event.target.closest("[data-action]") : null;
     if (!button) return;
@@ -2045,6 +2920,30 @@
         });
       },
       installTools: function (self) { return self.installTools(); },
+      dismissError: function (self) { self.state.lastError = ""; self.render(); return Promise.resolve(); },
+      reloadJournal: function (self) {
+        self.loadJournal();
+        self.logLine("[维护] 台账已刷新");
+        self.render();
+        return Promise.resolve();
+      },
+      planCleanup: function (self) {
+        self.previewCleanup(!!self.state.form.removeToolchain);
+        return Promise.resolve(self.state.cleanup.plan);
+      },
+      confirmCleanup: function (self) {
+        var current = self.state.cleanup;
+        var wanted = !!self.state.form.removeToolchain;
+        // A plan goes stale after 15 s or when the toolchain option changes.
+        var fresh = !!(current && current.armedAt && Date.now() - current.armedAt < 15000 &&
+          current.removeToolchain === wanted);
+        if (!fresh) {
+          self.previewCleanup(wanted);
+          self.logLine("[维护] 计划已刷新，请核对后再点一次「确认清除」");
+          return Promise.resolve(null);
+        }
+        return self.runCleanup();
+      },
       pickFolder: function (self) { return self.pickFolder(); },
       saveToken: function (self) { return self.saveToken(); },
       verifyToken: function (self) { return self.verifyToken(); },
@@ -2123,6 +3022,79 @@
     return input;
   };
 
+  /* ---------- UI ---------- */
+
+  var UI_STYLE = [
+    ".agv{--agv-accent:var(--primary-color,#185FA5);--agv-fg:var(--text-color,#e6e8ea);--agv-border:var(--border-color,rgba(128,128,128,.26));--agv-soft:rgba(128,128,128,.10);--agv-ok:#2E9E6B;--agv-warn:#C08A2E;--agv-bad:#CB5150;color:var(--agv-fg);font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;line-height:1.55;padding:6px 6px 28px}",
+    ".agv *{box-sizing:border-box}",
+    ".agv-head{display:flex;align-items:center;gap:8px;padding:2px 6px 8px}",
+    ".agv-title{flex:1;min-width:0;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+    ".agv-title small{font-weight:400;opacity:.55;font-size:11px;margin-left:6px}",
+    ".agv-head-actions{display:flex;gap:6px;flex:0 0 auto}",
+    ".agv-btn{appearance:none;border:1px solid var(--agv-border);background:transparent;color:inherit;border-radius:999px;padding:6px 12px;font-size:12.5px;line-height:1.2;cursor:pointer;transition:background .15s,border-color .15s,opacity .15s}",
+    ".agv-btn:hover{background:var(--agv-soft)}",
+    ".agv-btn.primary{background:var(--agv-accent);border-color:var(--agv-accent);color:#fff}",
+    ".agv-btn.primary:hover{filter:brightness(1.08)}",
+    ".agv-btn.danger{border-color:rgba(203,81,80,.55);color:#CB5150}",
+    ".agv-btn.danger.armed{background:#CB5150;border-color:#CB5150;color:#fff}",
+    ".agv-btn.ghost{border-color:transparent;opacity:.75;padding:6px 9px}",
+    ".agv-btn:disabled{opacity:.4;cursor:default}",
+    ".agv-tabs{display:flex;gap:2px;overflow-x:auto;padding:0 4px 10px;scrollbar-width:none}",
+    ".agv-tabs::-webkit-scrollbar{display:none}",
+    ".agv-tab{flex:0 0 auto;border:0;background:transparent;color:inherit;opacity:.6;border-radius:8px;padding:7px 11px;font-size:13px;cursor:pointer}",
+    ".agv-tab.active{opacity:1;background:var(--agv-soft);box-shadow:inset 0 -2px 0 var(--agv-accent)}",
+    ".agv-body{padding:0 4px}",
+    ".agv-card{border:1px solid var(--agv-border);border-radius:14px;padding:12px 13px;margin:0 0 10px;background:var(--agv-soft)}",
+    ".agv-card>h3{margin:0 0 10px;font-size:13px;font-weight:600;letter-spacing:.02em;opacity:.9}",
+    ".agv-card>h3 .agv-h3tip{font-weight:400;opacity:.55;font-size:11.5px;margin-left:6px}",
+    ".agv-status{display:flex;gap:9px;align-items:flex-start;padding:9px 10px;border-radius:11px;border:1px solid var(--agv-border);margin-bottom:10px}",
+    ".agv-status.ok{border-color:rgba(46,158,107,.45);background:rgba(46,158,107,.10)}",
+    ".agv-status.warn{border-color:rgba(192,138,46,.45);background:rgba(192,138,46,.10)}",
+    ".agv-status.bad{border-color:rgba(203,81,80,.45);background:rgba(203,81,80,.10)}",
+    ".agv-dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;margin-top:6px;background:var(--agv-warn)}",
+    ".agv-dot.ok{background:var(--agv-ok)}.agv-dot.bad{background:var(--agv-bad)}.agv-dot.idle{background:#8a8a8a}",
+    ".agv-status-text{flex:1;min-width:0}",
+    ".agv-status-text b{display:block;font-size:13px;font-weight:600}",
+    ".agv-status-text span{display:block;font-size:12px;opacity:.75;word-break:break-word}",
+    ".agv-caps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:10px}",
+    ".agv-cap{border:1px solid var(--agv-border);border-radius:10px;padding:7px 4px;text-align:center;font-size:11.5px}",
+    ".agv-cap strong{display:block;font-size:11px;font-weight:600;opacity:.7}",
+    ".agv-cap span{display:block;margin-top:2px;font-size:11px}",
+    ".agv-cap.ok span{color:var(--agv-ok)}.agv-cap.missing span{color:var(--agv-bad)}",
+    ".agv-field{display:block;margin:0 0 10px}",
+    ".agv-field>span{display:block;margin-bottom:5px;font-size:12px;opacity:.72}",
+    ".agv-field input,.agv-field select{width:100%;padding:9px 10px;border:1px solid var(--agv-border);border-radius:10px;background:transparent;color:inherit;font-size:13px;font-family:inherit}",
+    ".agv-field input:focus,.agv-field select:focus{outline:none;border-color:var(--agv-accent)}",
+    ".agv-check{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12.5px}",
+    ".agv-actions{display:flex;flex-wrap:wrap;gap:6px}",
+    ".agv-hint{margin:8px 0 0;font-size:11.5px;opacity:.62;word-break:break-word}",
+    ".agv-hint.mono{font-family:ui-monospace,Menlo,Consolas,monospace}",
+    ".agv-rows{display:flex;flex-direction:column;gap:6px}",
+    ".agv-row{display:flex;align-items:center;gap:8px;font-size:12.5px}",
+    ".agv-row .k{flex:1;min-width:0;opacity:.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    ".agv-row .v{flex:0 0 auto;opacity:.6;font-variant-numeric:tabular-nums}",
+    ".agv-badge{flex:0 0 auto;font-size:10.5px;padding:1px 6px;border-radius:999px;border:1px solid var(--agv-border);opacity:.85}",
+    ".agv-badge.ok{color:var(--agv-ok);border-color:rgba(46,158,107,.5)}",
+    ".agv-badge.warn{color:var(--agv-warn);border-color:rgba(192,138,46,.5)}",
+    ".agv-badge.bad{color:var(--agv-bad);border-color:rgba(203,81,80,.5)}",
+    ".agv-plan{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}",
+    ".agv-plan li{border:1px solid var(--agv-border);border-radius:10px;padding:8px 10px}",
+    ".agv-plan b{font-size:12.5px;font-weight:600}",
+    ".agv-plan p{margin:2px 0 0;font-size:11.5px;opacity:.68;white-space:pre-wrap;word-break:break-word}",
+    ".agv-plan li.high{border-color:rgba(203,81,80,.45)}",
+    ".agv-keeps{list-style:none;margin:6px 0 0;padding:0;font-size:11.5px;opacity:.7}",
+    ".agv-keeps li{padding:1px 0 1px 12px;position:relative}",
+    ".agv-keeps li:before{content:'·';position:absolute;left:2px}",
+    ".agv-error{margin:8px 0;padding:9px 10px;border-radius:10px;border:1px solid rgba(203,81,80,.45);background:rgba(203,81,80,.12);font-size:12px;word-break:break-word}",
+    ".agv-busy{margin:0 0 8px;font-size:11.5px;opacity:.7;display:flex;align-items:center;gap:7px}",
+    ".agv-spin{width:11px;height:11px;border-radius:50%;border:2px solid var(--agv-accent);border-top-color:transparent;animation:agvspin .8s linear infinite}",
+    "@keyframes agvspin{to{transform:rotate(360deg)}}",
+    ".agv-logbox{margin:6px 0 0}",
+    ".agv-logbox summary{cursor:pointer;font-size:12px;opacity:.7;padding:4px 0;list-style:none}",
+    ".agv-logbox summary::-webkit-details-marker{display:none}",
+    ".agv-log{margin:6px 0 0;max-height:240px;overflow:auto;padding:9px 10px;border:1px solid var(--agv-border);border-radius:10px;background:rgba(127,127,127,.08);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-all}"
+  ].join("\n");
+
   AcodePlugin.prototype.renderTabs = function () {
     var tabs = [
       ["home", "概览"],
@@ -2130,20 +3102,34 @@
       ["git", "Git"],
       ["vue", "Vue"],
       ["preview", "预览"],
+      ["maintenance", "维护"],
       ["compat", "兼容"]
     ];
     var self = this;
     return (
-      '<div class="agv-tabs">' +
+      '<div class="agv-tabs" role="tablist">' +
       tabs.map(function (tab) {
         return (
-          '<button type="button" data-action="tab" data-tab="' + tab[0] + '" ' +
+          '<button type="button" role="tab" data-action="tab" data-tab="' + tab[0] + '" ' +
+          'aria-selected="' + (self.state.tab === tab[0] ? "true" : "false") + '" ' +
           'class="agv-tab ' + (self.state.tab === tab[0] ? "active" : "") + '">' +
           escapeHtml(tab[1]) +
           "</button>"
         );
       }).join("") +
       "</div>"
+    );
+  };
+
+  AcodePlugin.prototype.envStatusCard = function () {
+    var env = this.state.env;
+    var cls = env.status === "checking" ? "idle" : env.level === "ok" ? "ok" : env.level === "blocked" ? "bad" : "warn";
+    return (
+      '<div class="agv-status ' + (cls === "ok" ? "ok" : cls === "bad" ? "bad" : "warn") + '">' +
+      '<i class="agv-dot ' + cls + '"></i>' +
+      '<div class="agv-status-text"><b>' +
+      escapeHtml(env.status === "checking" ? "正在检测环境…" : env.headline || "尚未检测环境") +
+      "</b><span>" + escapeHtml(env.detail || "首次使用会自动检测") + "</span></div></div>"
     );
   };
 
@@ -2155,10 +3141,14 @@
       ["npm", "npm"],
       ["python3", "Python"]
     ];
-    var self = this;
+    var journal = this.state.journal || this.readJournal();
+    var owned = Object.keys(journal.apk).filter(function (name) {
+      return journal.apk[name].installedByUs && !journal.apk[name].preexisting;
+    });
     return (
       '<section class="agv-card">' +
-      '<h3>环境</h3>' +
+      '<h3>运行环境</h3>' +
+      this.envStatusCard() +
       '<div class="agv-caps">' +
       cells.map(function (cell) {
         var ok = !!caps[cell[0]];
@@ -2168,30 +3158,30 @@
         );
       }).join("") +
       "</div>" +
-      '<p class="agv-hint">' + escapeHtml(this.state.env.detail || "尚未检查") + "</p>" +
-      '<p class="agv-hint">' + escapeHtml(this.state.capsText) + "</p>" +
-      (this.state.capsMode === "android" || !this.state.caps || !this.state.caps.git
-        ? '<p class="agv-hint">git/node/npm 在 Alpine 里，不在 Android 系统环境。若全部显示缺失，请先打开 Acode 终端初始化 Alpine，再点「一键安装工具链」。</p>'
-        : "") +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="fixEnv">修复 Alpine 环境</button>' +
-      '<button type="button" data-action="detect">检测环境</button>' +
-      '<button type="button" data-action="installTools">一键安装工具链</button>' +
+      '<button type="button" class="agv-btn" data-action="detect">检测环境</button>' +
+      '<button type="button" class="agv-btn" data-action="fixEnv">修复环境</button>' +
+      '<button type="button" class="agv-btn primary" data-action="installTools">一键安装工具链</button>' +
       "</div>" +
+      '<p class="agv-hint">git / node / npm 装在 Acode 的 Alpine 终端里。若四项全缺，先在 Acode 终端打开一次完成初始化，再回来安装。' +
+      (owned.length ? "本插件已登记安装：" + escapeHtml(owned.join(" / ")) + "。" : "") +
+      "</p>" +
+      '<p class="agv-hint mono">' + escapeHtml(this.state.capsText || "") + "</p>" +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>项目目录</h3>" +
-      this.field("projectDir", " Alpine 中的绝对路径", "text", { placeholder: "/storage/emulated/0/Projects", test: "project-dir" }) +
-      '<div class="agv-actions"><button type="button" data-action="pickFolder">从文件管理器选择</button></div>' +
-      '<p class="agv-hint">SAF 的 content:// 目录无法在 Alpine 中使用，请选择 /storage/emulated/0/... 下的真实路径。</p>' +
+      this.field("projectDir", "Alpine 中的绝对路径", "text", { placeholder: "/storage/emulated/0/Projects", test: "project-dir" }) +
+      '<div class="agv-actions"><button type="button" class="agv-btn" data-action="pickFolder">从文件管理器选择</button></div>' +
+      '<p class="agv-hint">SAF 的 content:// 目录无法在 Alpine 里访问，请选 /storage/emulated/0/... 下的真实路径。</p>' +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>常用入口</h3>" +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="quickCommitPush">提交并同步到 GitHub</button>' +
-      '<button type="button" data-action="openBrowser">打开内置浏览器</button>' +
+      '<button type="button" class="agv-btn primary" data-action="quickCommitPush">提交并同步</button>' +
+      '<button type="button" class="agv-btn" data-action="smartRun">运行项目</button>' +
+      '<button type="button" class="agv-btn" data-action="openBrowser">打开浏览器</button>' +
       "</div>" +
-      '<p class="agv-hint">命令面板：Git + Vue Studio: 打开 / 提交并推送（Ctrl+Alt+G）</p>' +
+      '<p class="agv-hint">快捷键：Ctrl+Alt+G 打开面板 · Ctrl+Alt+R 运行 · Ctrl+Alt+B 浏览器</p>' +
       "</section>"
     );
   };
@@ -2210,35 +3200,39 @@
     return (
       '<section class="agv-card">' +
       "<h3>GitHub 身份</h3>" +
-      '<p class="agv-hint">Token：' + escapeHtml(this.state.tokenMask) + "</p>" +
-      this.field("token", "Personal Access Token（仅勾选 repo）", "password", { placeholder: "ghp_...", test: "token" }) +
+      '<div class="agv-row"><span class="k">Token</span><span class="v">' + escapeHtml(this.state.tokenMask) + "</span></div>" +
+      this.field("token", "Personal Access Token（只需 repo 权限）", "password", { placeholder: "ghp_...", test: "token" }) +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="saveToken">保存 Token</button>' +
-      '<button type="button" data-action="verifyToken">验证</button>' +
-      '<button type="button" data-action="clearToken">清除</button>' +
+      '<button type="button" class="agv-btn" data-action="saveToken">保存</button>' +
+      '<button type="button" class="agv-btn" data-action="verifyToken">验证</button>' +
+      '<button type="button" class="agv-btn danger" data-action="clearToken">清除</button>' +
       "</div>" +
-      '<p class="agv-hint">Token 存于 Acode 加密 PluginContext；老版本仅保存在本次会话内存中。</p>' +
+      '<p class="agv-hint">Token 存在 Acode 加密的 PluginContext 里；旧版 Acode 缺该 API 时只保存在本次会话内存。</p>' +
       "</section>" +
       '<section class="agv-card">' +
-      "<h3>仓库</h3>" +
+      '<h3>仓库列表<span class="agv-h3tip">' + this.state.repos.length + " 个</span></h3>" +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="listRepos">载入我的仓库</button>' +
+      '<button type="button" class="agv-btn" data-action="listRepos">载入我的仓库</button>' +
       "</div>" +
       '<label class="agv-field"><span>从列表选择</span><select data-field="repoPick" data-testid="repo-pick">' +
       options.join("") +
       "</select></label>" +
-      '<div class="agv-actions"><button type="button" data-action="useRepo">使用选中仓库</button></div>' +
+      '<div class="agv-actions"><button type="button" class="agv-btn" data-action="useRepo">使用选中仓库</button></div>' +
+      "</section>" +
+      '<section class="agv-card">' +
+      "<h3>克隆</h3>" +
       this.field("cloneUrl", "仓库 URL", "text", { placeholder: "https://github.com/user/repo.git", test: "clone-url" }) +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="cloneRepo">克隆</button>' +
-      '<button type="button" data-action="openGithub">在浏览器打开</button>' +
+      '<button type="button" class="agv-btn primary" data-action="cloneRepo">克隆到项目目录</button>' +
+      '<button type="button" class="agv-btn" data-action="openGithub">在浏览器打开</button>' +
       "</div>" +
+      '<p class="agv-hint">克隆目标为项目目录下的同名文件夹；已存在的目录不会被覆盖。</p>' +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>新建仓库</h3>" +
       this.field("newRepoName", "仓库名", "text", { placeholder: "my-vue-app", test: "new-repo" }) +
       this.field("newRepoPrivate", "私有仓库", "checkbox", { test: "new-private" }) +
-      '<div class="agv-actions"><button type="button" data-action="createRepo">创建仓库</button></div>' +
+      '<div class="agv-actions"><button type="button" class="agv-btn" data-action="createRepo">创建仓库</button></div>' +
       "</section>"
     );
   };
@@ -2247,82 +3241,183 @@
     return (
       '<section class="agv-card">' +
       "<h3>本地仓库</h3>" +
-      '<p class="agv-hint">' + escapeHtml(this.state.form.projectDir) + "</p>" +
-      '<div class="agv-actions">' +
-      '<button type="button" data-action="initRepo">初始化仓库</button>' +
-      '<button type="button" data-action="setRemote">设置 origin</button>' +
+      '<div class="agv-rows">' +
+      '<div class="agv-row"><span class="k">目录</span><span class="v mono">' + escapeHtml(this.state.form.projectDir || "") + "</span></div>" +
+      '<div class="agv-row"><span class="k">分支</span><span class="v">' + escapeHtml(this.state.branch || "未知") + "</span></div>" +
+      '<div class="agv-row"><span class="k">改动</span><span class="v">' + this.state.changed.length + " 个文件</span></div>" +
+      "</div>" +
+      '<div class="agv-actions" style="margin-top:10px">' +
+      '<button type="button" class="agv-btn" data-action="initRepo">初始化仓库</button>' +
+      '<button type="button" class="agv-btn" data-action="setRemote">设置 origin</button>' +
+      '<button type="button" class="agv-btn" data-action="refreshGit">刷新状态</button>' +
       "</div>" +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>查看</h3>" +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="status">状态</button>' +
-      '<button type="button" data-action="log">提交记录</button>' +
-      '<button type="button" data-action="branches">分支</button>' +
-      '<button type="button" data-action="diff">差异统计</button>' +
+      '<button type="button" class="agv-btn" data-action="status">状态</button>' +
+      '<button type="button" class="agv-btn" data-action="log">提交记录</button>' +
+      '<button type="button" class="agv-btn" data-action="branches">分支</button>' +
+      '<button type="button" class="agv-btn" data-action="diff">差异统计</button>' +
       "</div>" +
+      '<p class="agv-hint">输出写在下方「运行日志」里。</p>' +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>提交与同步</h3>" +
       this.field("commitMessage", "提交说明", "text", { placeholder: "fix: 移动端调整", test: "commit-message" }) +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="stageAll">暂存全部</button>' +
-      '<button type="button" data-action="commit">提交</button>' +
-      '<button type="button" data-action="pull">拉取</button>' +
-      '<button type="button" data-action="push">推送</button>' +
-      '<button type="button" data-action="quickCommitPush" class="primary">提交并同步</button>' +
+      '<button type="button" class="agv-btn" data-action="stageAll">暂存全部</button>' +
+      '<button type="button" class="agv-btn" data-action="commit">提交</button>' +
+      '<button type="button" class="agv-btn" data-action="pull">拉取</button>' +
+      '<button type="button" class="agv-btn" data-action="push">推送</button>' +
+      '<button type="button" class="agv-btn primary" data-action="quickCommitPush">提交并同步</button>' +
       "</div>" +
+      '<p class="agv-hint">没有改动时不会产生空提交；没有配置远程仓库时只做本地提交。</p>' +
       "</section>"
     );
   };
 
   AcodePlugin.prototype.renderVue = function () {
+    var caps = this.state.caps;
+    var ready = !!(caps && caps.node && caps.npm);
     return (
       '<section class="agv-card">' +
       "<h3>创建 Vue + Vite 项目</h3>" +
       this.field("vueName", "项目名", "text", { placeholder: "my-vue-app", test: "vue-name" }) +
-      '<p class="agv-hint">创建在下面的项目目录内（当前：' + escapeHtml(this.state.form.projectDir) + "）</p>" +
-      '<div class="agv-actions"><button type="button" data-action="createVueProject">创建项目</button></div>' +
+      '<p class="agv-hint">会创建在当前项目目录（' + escapeHtml(this.state.form.projectDir || "") + "）下，目录已存在时不覆盖。</p>" +
+      '<div class="agv-actions"><button type="button" class="agv-btn primary" data-action="createVueProject">创建项目</button></div>' +
       "</section>" +
       '<section class="agv-card">' +
-      "<h3>运行</h3>" +
+      '<h3>依赖与运行' +
+      '<span class="agv-h3tip">' + (ready ? "node 工具链就绪" : "需要 node + npm") + "</span></h3>" +
+      (ready ? "" :
+        '<div class="agv-status warn"><i class="agv-dot"></i><div class="agv-status-text"><b>缺少 node 或 npm</b>' +
+        "<span>安装依赖与启动 dev server 都需要它们，先到「概览」页一键安装工具链</span></div></div>") +
       this.field("port", "开发服务器端口", "number", { placeholder: "5173", test: "port" }) +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="npmInstall">安装依赖</button>' +
-      '<button type="button" data-action="startDev" class="primary">启动开发服务器</button>' +
-      '<button type="button" data-action="stopDev">停止</button>' +
-      '<button type="button" data-action="buildVue">构建 dist</button>' +
+      '<button type="button" class="agv-btn" data-action="npmInstall">安装依赖</button>' +
+      '<button type="button" class="agv-btn primary" data-action="startDev">启动开发服务器</button>' +
+      '<button type="button" class="agv-btn" data-action="stopDev">停止</button>' +
+      '<button type="button" class="agv-btn" data-action="buildVue">构建 dist</button>' +
       "</div>" +
       '<p class="agv-hint">' +
       (this.state.devUuid ? "开发服务器：运行中" : "开发服务器：未运行") +
+      " · 端口占用时 Vite 会直接报错退出（strictPort）" +
       "</p>" +
       "</section>"
     );
   };
 
   AcodePlugin.prototype.renderPreview = function () {
+    var caps = this.state.caps;
+    var hasStatic = !!(caps && (caps.python3 || caps.busybox));
+    var hasNode = !!(caps && caps.node && caps.npm);
     return (
       '<section class="agv-card">' +
       "<h3>内置浏览器</h3>" +
       this.field("browserUrl", "地址", "url", { placeholder: "http://127.0.0.1:5173", test: "browser-url" }) +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="openBrowser" class="primary">打开</button>' +
-      '<button type="button" data-action="reloadBrowser">刷新</button>' +
-      '<button type="button" data-action="previewVue">一键预览 Vue</button>' +
-      '<button type="button" data-action="previewStatic">一键预览当前目录</button>' +
+      '<button type="button" class="agv-btn primary" data-action="openBrowser">打开</button>' +
+      '<button type="button" class="agv-btn" data-action="reloadBrowser">刷新</button>' +
       "</div>" +
-      '<p class="agv-hint">Vite 的 5173 端口与静态服务器端口都属于 127.0.0.1，手机浏览器/Acode WebView 可直接访问。</p>' +
+      '<p class="agv-hint">只支持 http:// 与 https://。手机浏览器与 Acode WebView 都能访问 127.0.0.1。</p>' +
       "</section>" +
       '<section class="agv-card">' +
-      "<h3>静态目录预览</h3>" +
+      '<h3>Vite 开发服务器<span class="agv-h3tip">需要 node + npm</span></h3>' +
+      (hasNode
+        ? '<div class="agv-status ok"><i class="agv-dot ok"></i><div class="agv-status-text"><b>Node 工具链就绪</b><span>' +
+          (this.state.devUuid ? "开发服务器正在运行" : "点击下方按钮启动开发服务器") + "</span></div></div>"
+        : '<div class="agv-status warn"><i class="agv-dot"></i><div class="agv-status-text"><b>缺少 node 或 npm</b><span>' +
+          "Vite 预览需要 node + npm，先到「概览」页安装工具链；Git 与静态预览不受影响</span></div></div>") +
+      this.field("port", "端口", "number", { placeholder: "5173", test: "port" }) +
+      '<div class="agv-actions">' +
+      '<button type="button" class="agv-btn primary" data-action="previewVue">启动并预览</button>' +
+      '<button type="button" class="agv-btn" data-action="startDev">仅启动</button>' +
+      '<button type="button" class="agv-btn" data-action="stopDev">停止</button>' +
+      "</div>" +
+      "</section>" +
+      '<section class="agv-card">' +
+      '<h3>当前目录静态预览<span class="agv-h3tip">需要 python3 或 busybox</span></h3>' +
+      (hasStatic
+        ? '<div class="agv-status ok"><i class="agv-dot ok"></i><div class="agv-status-text"><b>' +
+          (caps.python3 ? "将使用 python3 -m http.server" : "将使用 busybox httpd") + "</b><span>" +
+          (this.state.staticUuid ? "静态服务器正在运行" : "未运行") + "</span></div></div>"
+        : '<div class="agv-status warn"><i class="agv-dot"></i><div class="agv-status-text"><b>缺少 python3 与 busybox</b><span>' +
+          "静态预览依赖二者之一，安装工具链后即可使用</span></div></div>") +
       this.field("staticPort", "端口", "number", { placeholder: "8080", test: "static-port" }) +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="startStatic">启动静态服务器</button>' +
-      '<button type="button" data-action="stopStatic">停止</button>' +
+      '<button type="button" class="agv-btn primary" data-action="previewStatic">启动并预览</button>' +
+      '<button type="button" class="agv-btn" data-action="startStatic">仅启动</button>' +
+      '<button type="button" class="agv-btn" data-action="stopStatic">停止</button>' +
       "</div>" +
-      '<p class="agv-hint">' +
-      (this.state.staticUuid ? "静态服务器：运行中" : "静态服务器：未运行") +
-      "</p>" +
+      "</section>"
+    );
+  };
+
+  AcodePlugin.prototype.renderMaintenance = function () {
+    var journal = this.state.journal || this.readJournal();
+    var packages = Object.keys(journal.apk).sort();
+    var cleanup = this.state.cleanup;
+    var armed = !!(cleanup && cleanup.armedAt);
+    var rows = packages.length
+      ? packages.map(function (name) {
+          var entry = journal.apk[name];
+          var badge = entry.preexisting
+            ? '<span class="agv-badge warn">原有</span>'
+            : entry.installedByUs
+              ? '<span class="agv-badge bad">本插件安装</span>'
+              : '<span class="agv-badge">已记录</span>';
+          return '<div class="agv-row"><span class="k">' + escapeHtml(name) + "</span>" + badge + "</div>";
+        }).join("")
+      : '<div class="agv-row"><span class="k">台账为空：尚未通过本插件安装任何 Alpine 包</span></div>';
+    var planHtml = "";
+    if (cleanup && cleanup.plan) {
+      planHtml =
+        '<ul class="agv-plan">' +
+        cleanup.plan.steps.map(function (step) {
+          return (
+            '<li class="' + (step.risk === "high" ? "high" : "") + '">' +
+            "<b>" + escapeHtml(step.title) + "</b>" +
+            '<span class="agv-badge ' + (step.risk === "high" ? "bad" : "ok") + '">' + escapeHtml(step.risk) + "</span>" +
+            "<p>" + escapeHtml(step.detail) + "</p></li>"
+          );
+        }).join("") +
+        "</ul>" +
+        '<p class="agv-hint">不会删除：</p><ul class="agv-keeps">' +
+        cleanup.plan.keeps.map(function (keep) {
+          return "<li>" + escapeHtml(keep) + "</li>";
+        }).join("") +
+        "</ul>" +
+        (cleanup.plan.warnings.length
+          ? '<p class="agv-hint">' + cleanup.plan.warnings.map(escapeHtml).join("<br />") + "</p>"
+          : "");
+      planHtml += cleanup.report && cleanup.report.length
+        ? '<pre class="agv-log">' + escapeHtml(cleanup.report.join("\n")) + "</pre>"
+        : "";
+    }
+    return (
+      '<section class="agv-card">' +
+      "<h3>安装台账</h3>" +
+      '<p class="agv-hint">记录本插件通过 apk 安装的包，并标记哪些是设备上原本就有的。卸载插件前先在这里清除，工具链不会被留给系统，也不会波及别人的包。</p>' +
+      '<div class="agv-rows">' + rows + "</div>" +
+      '<div class="agv-actions" style="margin-top:10px">' +
+      '<button type="button" class="agv-btn" data-action="reloadJournal">刷新台账</button>' +
+      "</div>" +
+      "</section>" +
+      '<section class="agv-card">' +
+      "<h3>一键清除</h3>" +
+      '<p class="agv-hint">先点「生成清理计划」预览，再点一次「确认清除」（15 秒内有效）才会真正执行。两步确认避免误触。</p>' +
+      "</section>" +
+      '<section class="agv-card">' +
+      "<h3>清理计划</h3>" +
+      this.field("removeToolchain", "连同本插件安装的工具链一起卸载", "checkbox") +
+      '<div class="agv-actions">' +
+      '<button type="button" class="agv-btn" data-action="planCleanup">生成清理计划</button>' +
+      '<button type="button" class="agv-btn danger ' + (armed ? "armed" : "") + '" data-action="confirmCleanup">' +
+      (armed ? "确认清除（再点一次）" : "确认清除") +
+      "</button>" +
+      "</div>" +
+      planHtml +
       "</section>"
     );
   };
@@ -2338,7 +3433,7 @@
       );
     }).join("");
     var issues = this.state.portability;
-    var portabilityText = issues === null
+    var portabilityText = issues === null || issues === undefined
       ? "尚未检查"
       : issues.length
         ? issues.map(function (issue) { return "· " + escapeHtml(issue); }).join("<br />")
@@ -2346,78 +3441,68 @@
     return (
       '<section class="agv-card">' +
       "<h3>Acode API 兼容性</h3>" +
-      '<div class="agv-caps">' + rows + "</div>" +
-      '<p class="agv-hint">缺失的 API 会自动降级；侧栏在缺少 sidebarApps 时不可用，但主面板功能保留。</p>' +
+      '<div class="agv-caps" style="grid-template-columns:repeat(3,minmax(0,1fr))">' + rows + "</div>" +
+      '<p class="agv-hint">缺失的 API 会自动降级；侧栏不可用时主面板功能保留。</p>' +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>Git 可移植性</h3>" +
       '<p class="agv-hint">' + portabilityText + "</p>" +
       '<div class="agv-actions">' +
-      '<button type="button" data-action="checkCompat">重新检测 API</button>' +
-      '<button type="button" data-action="checkPortability">检查项目可移植性</button>' +
+      '<button type="button" class="agv-btn" data-action="checkCompat">重新检测 API</button>' +
+      '<button type="button" class="agv-btn" data-action="checkPortability">检查项目可移植性</button>' +
       "</div>" +
-      '<p class="agv-hint">生成的 Vue 项目包含 .gitattributes，并把 core.autocrlf 设为 false，复制整个仓库到电脑后无需改配置即可 commit / push。</p>' +
+      '<p class="agv-hint">生成的 Vue 项目带 .gitattributes，并把 core.autocrlf 设为 false；整个仓库复制到电脑后无需改配置即可提交。</p>' +
       "</section>"
     );
   };
 
   AcodePlugin.prototype.render = function () {
     if (!this.root || typeof this.root.innerHTML === "undefined") return;
-    var self = this;
     var content = {
       home: this.renderHome(),
       repo: this.renderRepo(),
       git: this.renderGit(),
       vue: this.renderVue(),
       preview: this.renderPreview(),
+      maintenance: this.renderMaintenance(),
       compat: this.renderCompat()
     }[this.state.tab] || "";
+    var env = this.state.env;
+    /* Only a measured, real blockage gets a banner. "unknown" and "checking"
+     * stay silent so a fresh install never opens on a scary red bar. */
+    var banner = env.status === "blocked"
+      ? '<div class="agv-status bad" style="margin:0 4px 10px"><i class="agv-dot bad"></i>' +
+        '<div class="agv-status-text"><b>' + escapeHtml(env.headline || "环境不可用") + "</b><span>" +
+        escapeHtml(env.detail || "") + "</span></div>" +
+        '<button type="button" class="agv-btn" data-action="fixEnv">修复</button>' +
+        '<button type="button" class="agv-btn primary" data-action="installTools">安装</button></div>'
+      : "";
     this.root.innerHTML =
       '<div class="agv">' +
-      '<div class="agv-head"><strong>Git + Vue Studio v' + VERSION + "</strong>" +
+      '<div class="agv-head"><div class="agv-title">Git + Vue Studio<small>v' + VERSION + "</small></div>" +
       '<span class="agv-head-actions">' +
-      '<button type="button" data-action="smartRun" class="primary">运行</button>' +
-      '<button type="button" data-action="openBrowser">浏览器</button>' +
-      '<button type="button" data-action="hide" aria-label="关闭">关闭</button>' +
+      '<button type="button" class="agv-btn primary" data-action="smartRun">运行</button>' +
+      '<button type="button" class="agv-btn" data-action="openBrowser">浏览器</button>' +
+      '<button type="button" class="agv-btn ghost" data-action="hide" aria-label="关闭">✕</button>' +
       "</span></div>" +
       this.renderTabs() +
+      banner +
+      (this.state.busy ? '<div class="agv-busy"><i class="agv-spin"></i>执行中…</div>' : "") +
       '<div class="agv-body">' + content + "</div>" +
-      (this.state.lastError ? '<div class="agv-error">' + escapeHtml(this.state.lastError) + "</div>" : "") +
-      (this.state.busy ? '<div class="agv-busy">执行中…</div>' : "") +
+      (this.state.lastError
+        ? '<div class="agv-error">' + escapeHtml(this.state.lastError) +
+          ' <button type="button" class="agv-btn ghost" data-action="dismissError">知道了</button></div>'
+        : "") +
+      '<details class="agv-logbox"' + (this.state.logOpen ? " open" : "") + '>' +
+      '<summary>运行日志（' + this.state.log.split("\n").filter(Boolean).length + " 行）</summary>" +
       '<pre class="agv-log" data-log>' + escapeHtml(this.state.log) + "</pre>" +
+      "</details>" +
       "</div>";
     var style = this.root.querySelector(".agv-style");
     if (!style) {
       style = document.createElement("style");
       style.className = "agv-style";
-      style.textContent = [
-        ".agv{font-family:system-ui,-apple-system,sans-serif;font-size:14px;line-height:1.5;padding:8px 4px 24px}",
-        ".agv-head{display:flex;align-items:center;justify-content:space-between;padding:4px 10px 10px}",
-        ".agv-head button{padding:4px 10px}",
-        ".agv-head-actions{display:flex;gap:4px;align-items:center}",
-        ".agv-tabs{display:flex;gap:4px;overflow-x:auto;padding:0 8px 8px}",
-        ".agv-tab{flex:0 0 auto;padding:6px 12px;border:1px solid var(--color-border-tertiary,#ddd);background:transparent;color:inherit;border-radius:8px}",
-        ".agv-tab.active{background:#185FA5;color:#fff;border-color:#185FA5}",
-        ".agv-body{padding:0 8px}",
-        ".agv-card{padding:12px;margin:8px 0;border:1px solid var(--color-border-tertiary,#ddd);border-radius:12px;background:rgba(127,127,127,.05)}",
-        ".agv-card h3{margin:0 0 8px;font-size:15px;font-weight:500}",
-        ".agv-field{display:block;margin:8px 0}",
-        ".agv-field span{display:block;margin-bottom:4px;opacity:.8}",
-        ".agv-field input,.agv-field select{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--color-border-tertiary,#ddd);border-radius:8px;background:transparent;color:inherit}",
-        ".agv-check{display:flex;align-items:center;gap:6px;margin:8px 0}",
-        ".agv-actions{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}",
-        ".agv-actions button{padding:7px 11px;border:1px solid var(--color-border-tertiary,#ddd);border-radius:8px;background:transparent;color:inherit}",
-        ".agv-actions button.primary{background:#185FA5;color:#fff;border-color:#185FA5}",
-        ".agv-hint{margin:6px 0;font-size:12px;opacity:.75;word-break:break-all}",
-        ".agv-caps{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}",
-        ".agv-cap{padding:8px 4px;text-align:center;border-radius:8px;border:1px solid var(--color-border-tertiary,#ddd)}",
-        ".agv-cap strong,.agv-cap span{display:block}",
-        ".agv-cap.ok span{color:#0F6E56}",
-        ".agv-cap.missing span{color:#A32D2D}",
-        ".agv-error{margin:8px;padding:8px;border-radius:8px;background:#FCEBEB;color:#791F1F}",
-        ".agv-busy{margin:8px;padding:6px 8px;font-size:12px;opacity:.75}",
-        ".agv-log{max-height:220px;overflow:auto;margin:8px;padding:8px;border-radius:8px;background:rgba(127,127,127,.1);font-size:12px;white-space:pre-wrap;word-break:break-all}"
-      ].join("\n");
+      style.textContent = UI_STYLE;
       this.root.appendChild(style);
     }
   };
@@ -2476,6 +3561,26 @@
     isHttpUrl: isHttpUrl,
     parseRepoUrl: parseRepoUrl,
     parseCapabilities: parseCapabilities,
+    parseFlags: parseFlags,
+    capabilityText: capabilityText,
+    summarizeEnvironment: summarizeEnvironment,
+    sanitizePackageNames: sanitizePackageNames,
+    apkPresenceCommand: apkPresenceCommand,
+    apkInstallCommand: apkInstallCommand,
+    apkRemoveCommand: apkRemoveCommand,
+    symlinkProbeCommand: symlinkProbeCommand,
+    planSymlinkRepairs: planSymlinkRepairs,
+    repairCommands: repairCommands,
+    isSafeRemovalPath: isSafeRemovalPath,
+    createJournal: createJournal,
+    normalizeJournal: normalizeJournal,
+    recordApkSnapshot: recordApkSnapshot,
+    planCleanup: planCleanup,
+    CONFIG_KEY: CONFIG_KEY,
+    JOURNAL_KEY: JOURNAL_KEY,
+    ENV_CACHE_KEY: ENV_CACHE_KEY,
+    PLUGIN_HOME: PLUGIN_HOME,
+    TOOL_PACKAGES: TOOL_PACKAGES,
     gitAuthConfig: gitAuthConfig,
     maskSecret: maskSecret,
     buildVueTemplate: buildVueTemplate,

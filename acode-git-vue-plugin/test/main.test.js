@@ -247,14 +247,19 @@ test("registration wires lifecycle, commands, UI and capability detection", asyn
   await acode.init("file:///plugin/dir/", page, { ctx: null, firstInit: true });
   await new Promise((resolve) => setImmediate(resolve)); // init schedules detection asynchronously
 
-  assert.equal(acode.commands.size, 4);
+  assert.equal(acode.commands.size, 5);
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".open"));
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".browser"));
+  assert.ok(acode.commands.has(api.PLUGIN_ID + ".cleanup"));
   assert.match(page.body.innerHTML, /Git \+ Vue Studio/);
   assert.match(page.body.innerHTML, /agv-tab/);
-  // Startup is now side-effect free: dependency checks are manual from the overview page.
-  assert.equal(observed.length, 0);
+  // Startup now runs one quiet, batched probe instead of leaving env unknown.
+  const probes = observed.filter((call) => /command -v /.test(call.command));
+  assert.equal(probes.length, 1);
+  assert.match(probes[0].command, /command -v git/);
+  assert.doesNotMatch(probes[0].command, /\bfor\b|\bdo\b/);
+  assert.equal(acode.notifications.length, 0);
   assert.ok(acode.settings.list.length >= 3);
 
   acode.unmount();
@@ -399,6 +404,30 @@ test("sidebar registration failure does not break the main panel", async () => {
   assert.ok(acode.commands.has(api.PLUGIN_ID + ".run"));
 });
 
+test("the env banner only appears for a measured blockage", () => {
+  const plugin = new api.AcodePlugin();
+  plugin.root = { querySelector() { return null; }, appendChild() {}, innerHTML: "" };
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  plugin.state.tab = "preview";
+
+  // fresh install: nothing measured yet, so no scary red bar on any tab
+  plugin.state.env = { status: "unknown", level: "unknown", ready: false, detail: "尚未检测", headline: "", missing: [] };
+  plugin.render();
+  assert.doesNotMatch(plugin.root.innerHTML, /agv-status bad/);
+
+  // a real, measured failure does show one, with a fix action
+  plugin.state.env = { status: "blocked", level: "blocked", ready: false, detail: "git 不可用", headline: "命令行环境不可用", missing: ["git"] };
+  plugin.render();
+  assert.match(plugin.root.innerHTML, /agv-status bad/);
+  assert.match(plugin.root.innerHTML, /data-action="fixEnv"/);
+  assert.match(plugin.root.innerHTML, /data-action="installTools"/);
+
+  // ready: no banner either
+  plugin.state.env = { status: "ready", level: "ok", ready: true, detail: "ok", headline: "环境就绪 · alpine", missing: [] };
+  plugin.render();
+  assert.doesNotMatch(plugin.root.innerHTML, /agv-status bad/);
+});
+
 test("manifest allows old Acode builds and declares no store dependencies", () => {
   const manifest = JSON.parse(require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "plugin.json"), "utf8"));
   assert.ok(manifest.minVersionCode <= 290);
@@ -407,7 +436,7 @@ test("manifest allows old Acode builds and declares no store dependencies", () =
   assert.equal(manifest.license, "MIT");
 });
 
-test("environment initialization rebuilds symlinks before any git command", async () => {
+test("environment initialization repairs only missing symlinks and never deletes files", async () => {
   globalThis.localStorage = fakeStorage();
   const script = 'ln -s "$NATIVE_DIR/libtalloc.so" "$PREFIX/libtalloc.so"\nln -s "$NATIVE_DIR/libaxs.so" "$PREFIX/axs"';
   const calls = [];
@@ -416,6 +445,9 @@ test("environment initialization rebuilds symlinks before any git command", asyn
     async execute(command, alpine) {
       calls.push({ command, alpine });
       if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return script;
+      // first link already present, second one is blocked by a regular file
+      if (/echo L0/.test(command)) return "L0=1\nL1=3";
+      if (/command -v git/.test(command)) return "git=1\nnode=1\nnpm=1\npython3=1\nbusybox=1";
       return "ok";
     },
     async start() { return "uuid"; },
@@ -430,9 +462,12 @@ test("environment initialization rebuilds symlinks before any git command", asyn
   assert.equal(ready, true);
   assert.equal(plugin.state.env.ready, true);
   assert.equal(plugin.state.env.mode, "alpine");
-  assert.equal(calls.filter((call) => /rm -f .* && ln -s /.test(call.command)).length, 2);
-  assert.ok(calls.every((call) => call.alpine === false));
-  assert.match(plugin.state.log, /符号链接/);
+  assert.equal(plugin.state.env.links.ok, 1);
+  assert.equal(plugin.state.env.links.conflict, 1);
+  // nothing is removed, no conflicting file is overwritten
+  assert.equal(calls.filter((call) => /\brm /.test(call.command)).length, 0);
+  assert.equal(calls.filter((call) => /ln -s /.test(call.command)).length, 0);
+  assert.match(plugin.state.log, /已跳过/);
 });
 
 test("capability detection falls back to Android when Alpine is missing", async () => {
@@ -442,7 +477,8 @@ test("capability detection falls back to Android when Alpine is missing", async 
   globalThis.Executor = {
     async execute(command, alpine) {
       if (alpine) throw new Error("alpine not installed");
-      return "/system/bin/" + command.split(" ")[1];
+      if (/command -v git/.test(command)) return "git=1\nnode=0\nnpm=0\npython3=0\nbusybox=1";
+      return "";
     },
     async start() { return "uuid"; },
     async stop() { return "ok"; },
@@ -456,8 +492,9 @@ test("capability detection falls back to Android when Alpine is missing", async 
   await plugin.detect(false);
   assert.equal(plugin.state.capsMode, "android");
   assert.equal(plugin.state.caps.git, true);
-  assert.equal(plugin.state.caps.npm, true);
-  assert.match(plugin.state.log, /Alpine 尚未安装/);
+  assert.equal(plugin.state.caps.npm, false);
+  assert.equal(plugin.state.env.level, "warn");
+  assert.equal(plugin.state.env.ready, true);
 });
 
 test("sidebar app is registered and removed through the official API", async () => {
@@ -539,4 +576,307 @@ test("git commands are separate shell invocations with auth injected", async () 
   assert.equal(observed.length, 2);
   assert.match(observed[0], /add -A$/);
   assert.match(observed[1], /commit -m 'fix: message'$/);
+});
+
+test("environment summary distinguishes unknown, partial and blocked", () => {
+  assert.equal(api.summarizeEnvironment({}).level, "unknown");
+  const ok = api.summarizeEnvironment({ caps: { git: true, node: true, npm: true, python3: true }, mode: "alpine" });
+  assert.equal(ok.level, "ok");
+  assert.equal(ok.installable, false);
+  const partial = api.summarizeEnvironment({ caps: { git: true, node: false, npm: false }, mode: "alpine" });
+  assert.equal(partial.level, "warn");
+  assert.deepEqual(partial.missing, ["node", "npm"]);
+  assert.equal(partial.installable, true);
+  const blocked = api.summarizeEnvironment({ caps: {}, mode: "alpine", terminalInstalled: true });
+  assert.equal(blocked.level, "blocked");
+  assert.match(blocked.detail, /符号链接/);
+  const noTerminal = api.summarizeEnvironment({ caps: {}, mode: "", terminalInstalled: false });
+  assert.match(noTerminal.detail, /Alpine 终端/);
+});
+
+test("capability text reports every tool", () => {
+  assert.equal(
+    api.capabilityText({ git: true, node: false, npm: false, python3: true }, "alpine"),
+    "环境 alpine · git 就绪 · node 缺失 · npm 缺失 · python3 就绪"
+  );
+});
+
+test("apk helpers sanitise names and avoid shell loops", () => {
+  assert.deepEqual(api.sanitizePackageNames(["git", "nodejs; rm -rf /", "../evil", "npm"]), ["git", "npm"]);
+  const presence = api.apkPresenceCommand(["git", "npm"]);
+  assert.match(presence, /apk info -e git/);
+  assert.match(presence, /echo npm=0/);
+  assert.doesNotMatch(presence, /\bfor\b|\bdo\b|; rm/);
+  assert.equal(api.apkInstallCommand([]), "");
+  assert.equal(api.apkInstallCommand(["git"]), "apk update && apk add --no-cache git");
+  assert.equal(api.apkRemoveCommand(["git", "nodejs"]), "apk del git nodejs");
+  assert.equal(api.apkRemoveCommand(["; reboot"]), "");
+});
+
+test("symlink probe results plan create / ok / conflict without deleting", () => {
+  const pairs = [["$N/liba.so", "$PREFIX/a"], ["$N/libb.so", "$PREFIX/b"], ["$N/libc.so", "$PREFIX/c"]];
+  const plan = api.planSymlinkRepairs(pairs, "L0=0\nL1=1\nL2=3");
+  assert.deepEqual(plan.map((item) => item.action), ["create", "ok", "conflict"]);
+  const commands = api.repairCommands(plan);
+  assert.equal(commands.length, 1);
+  assert.match(commands[0], /^ln -s "\$N\/liba\.so" "\$PREFIX\/a"$/);
+  assert.doesNotMatch(commands[0], /\brm\b/);
+  // double quotes keep $PREFIX expandable, single quotes would freeze it
+  assert.doesNotMatch(commands[0], /'/);
+  assert.match(api.symlinkProbeCommand(pairs), /\[ -L "\$PREFIX\/a" \]/);
+});
+
+test("cleanup never touches paths outside the plugin home", () => {
+  const home = api.PLUGIN_HOME;
+  assert.equal(api.isSafeRemovalPath(home + "/logs", [home]), true);
+  assert.equal(api.isSafeRemovalPath(home, [home]), true);
+  assert.equal(api.isSafeRemovalPath("/storage/emulated/0/Projects/demo", [home]), false);
+  assert.equal(api.isSafeRemovalPath("/storage/emulated/0", [home]), false);
+  assert.equal(api.isSafeRemovalPath("/", [home]), false);
+  assert.equal(api.isSafeRemovalPath(home + "/../Projects", [home]), false);
+  assert.equal(api.isSafeRemovalPath(home + "/*", [home]), false);
+  assert.equal(api.isSafeRemovalPath("", [home]), false);
+});
+
+test("journal records pre-existing packages so cleanup keeps them", () => {
+  let journal = api.recordApkSnapshot(api.createJournal(), { git: true, nodejs: false });
+  assert.equal(journal.apk.git.preexisting, true);
+  assert.equal(journal.apk.nodejs.preexisting, false);
+  journal.apk.nodejs.installedByUs = true;
+  journal = api.recordApkSnapshot(journal, { git: true, nodejs: true });
+  assert.equal(journal.apk.git.preexisting, true);
+  assert.equal(journal.apk.git.installedByUs, false);
+  assert.equal(journal.apk.nodejs.preexisting, false);
+
+  const plan = api.planCleanup(journal, { removeToolchain: true });
+  assert.deepEqual(plan.packages, ["nodejs"]);
+  const apkStep = plan.steps.find((step) => step.id === "apk");
+  assert.deepEqual(apkStep.packages, ["nodejs"]);
+  assert.equal(apkStep.risk, "high");
+  assert.ok(plan.keeps.some((keep) => /其他插件/.test(keep)));
+});
+
+test("cleanup plan skips unsafe directories and explains what stays", () => {
+  const journal = api.createJournal();
+  journal.apk = { git: { preexisting: false, installedByUs: true, at: "" } };
+  journal.dirs = [api.PLUGIN_HOME + "/logs", "/storage/emulated/0/Projects"];
+  const keepAll = api.planCleanup(journal, { removeToolchain: false });
+  assert.equal(keepAll.steps.some((step) => step.id === "apk"), true);
+  assert.equal(keepAll.steps.find((step) => step.id === "files").paths.length, 1);
+  assert.equal(keepAll.warnings.length, 1);
+  assert.ok(keepAll.keeps.some((keep) => /工具链/.test(keep)));
+  assert.equal(api.planCleanup(null, {}).packages.length, 0);
+});
+
+test("normalizeJournal drops junk and keeps valid entries", () => {
+  const journal = api.normalizeJournal({
+    apk: { git: { preexisting: true, installedByUs: true }, "bad name": {}, "../x": {} },
+    dirs: [api.PLUGIN_HOME + "/logs", 42, ""],
+    notes: ["ok", null],
+    createdAt: "2024-01-01T00:00:00.000Z"
+  });
+  assert.deepEqual(Object.keys(journal.apk), ["git"]);
+  assert.equal(journal.apk.git.preexisting, true);
+  assert.deepEqual(journal.dirs, [api.PLUGIN_HOME + "/logs"]);
+  assert.deepEqual(journal.notes, ["ok"]);
+  assert.equal(journal.createdAt, "2024-01-01T00:00:00.000Z");
+});
+
+function fakeMaintenancePlugin() {
+  const store = fakeStorage();
+  globalThis.localStorage = store;
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  const calls = [];
+  globalThis.Executor = {
+    async execute(command) {
+      calls.push(command);
+      return "";
+    },
+    async start() {
+      return "uuid";
+    },
+    async stop() {
+      calls.push("stop:ok");
+      return "ok";
+    }
+  };
+  const acode = fakeAcode();
+  acode.removeIcon = (name) => calls.push("removeIcon:" + name);
+  const plugin = new api.AcodePlugin();
+  plugin.acode = acode;
+  plugin.root = { querySelector: () => null, appendChild() {}, innerHTML: "" };
+  plugin.secrets = {
+    get: async () => "",
+    set: async () => {},
+    remove: async () => calls.push("removeSecret")
+  };
+  plugin.state.form = { projectDir: "/storage/emulated/0/Projects", removeToolchain: true };
+  plugin.state.tab = "maintenance";
+  return { plugin, calls, store, acode };
+}
+
+test("one-click cleanup removes only what the plugin created", async () => {
+  const { plugin, calls, store } = fakeMaintenancePlugin();
+  const journal = api.createJournal();
+  journal.apk = {
+    git: { preexisting: true, installedByUs: false, at: "" },
+    nodejs: { preexisting: false, installedByUs: true, at: "" },
+    npm: { preexisting: false, installedByUs: true, at: "" }
+  };
+  journal.dirs = [api.PLUGIN_HOME + "/logs", "/storage/emulated/0/Projects/demo"];
+  store.setItem(api.JOURNAL_KEY, JSON.stringify(journal));
+  store.setItem(api.CONFIG_KEY, "{}");
+  store.setItem(api.ENV_CACHE_KEY, "{}");
+
+  const plan = await plugin.armCleanup(true);
+  assert.ok(plan.steps.some((step) => step.id === "storage"));
+  assert.equal(calls.filter((call) => /apk del/.test(call)).length, 0, "arm only builds a plan");
+
+  const report = await plugin.armCleanup(true);
+  assert.ok(Array.isArray(report));
+  const apkDel = calls.filter((call) => /apk del/.test(call));
+  assert.equal(apkDel.length, 1);
+  assert.match(apkDel[0], /apk del nodejs npm/);
+  assert.doesNotMatch(apkDel[0], /git/);
+  const removals = calls.filter((call) => /rm -rf/.test(call));
+  assert.equal(removals.length, 1);
+  assert.match(removals[0], /\.acode-git-vue\/logs/);
+  assert.equal(store.getItem(api.JOURNAL_KEY), null);
+  assert.equal(store.getItem(api.CONFIG_KEY), null);
+  assert.ok(calls.includes("removeSecret"));
+  assert.ok(calls.some((call) => /removeIcon:agv-git-icon/.test(call)));
+});
+
+test("cleanup keeps the journal when a step fails so it can be retried", async () => {
+  const { plugin, calls, store } = fakeMaintenancePlugin();
+  const journal = api.createJournal();
+  journal.apk = { nodejs: { preexisting: false, installedByUs: true, at: "" } };
+  store.setItem(api.JOURNAL_KEY, JSON.stringify(journal));
+  globalThis.Executor.execute = async (command) => {
+    calls.push(command);
+    if (/apk del/.test(command)) throw new Error("apk busy");
+    return "";
+  };
+  plugin.state.form.removeToolchain = true;
+  await plugin.armCleanup(true);
+  const report = await plugin.armCleanup(true);
+  assert.ok(report.some((line) => /未完成|重试/.test(line)));
+  const restored = JSON.parse(store.getItem(api.JOURNAL_KEY));
+  assert.ok(restored.apk.nodejs.installedByUs);
+});
+
+test("committing with a clean tree is a no-op instead of an error", async () => {
+  const { plugin } = fakeMaintenancePlugin();
+  plugin.state.tab = "git";
+  plugin.secrets.get = async () => "";
+  plugin.state.env = { status: "ready", level: "ok", ready: true, detail: "ok", mode: "alpine" };
+  plugin.state.caps = { git: true, node: true, npm: true, python3: true };
+  const commands = [];
+  plugin.git = async (args) => {
+    commands.push(args);
+    return "";
+  };
+  plugin.requireRepo = async () => true;
+  plugin.refreshGit = async () => true;
+  plugin.state.form.commitMessage = "test";
+  await plugin.commit();
+  assert.equal(commands.some((args) => /^commit /.test(args)), false);
+  assert.match(plugin.state.log, /没有需要提交的改动/);
+  assert.equal(plugin.state.lastError, "");
+});
+
+test("plugin icon and sidebar icon are well formed", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const png = fs.readFileSync(path.join(__dirname, "..", "icon.png"));
+  assert.deepEqual([...png.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(png.readUInt32BE(16), 512);
+  assert.equal(png.readUInt32BE(20), 512);
+  assert.equal(png[24], 8, "8 bit depth");
+  assert.equal(png[25], 6, "RGBA");
+  assert.ok(api.SIDEBAR_ICON_SVG.startsWith("<svg"));
+  assert.match(api.SIDEBAR_ICON_SVG, /viewBox="0 0 24 24"/);
+  assert.match(api.SIDEBAR_ICON_SVG, /fill="#fff"/);
+});
+
+test("generating a cleanup plan never executes it", async () => {
+  const { plugin, calls, store } = fakeMaintenancePlugin();
+  const journal = api.createJournal();
+  journal.apk = { nodejs: { preexisting: false, installedByUs: true, at: "" } };
+  store.setItem(api.JOURNAL_KEY, JSON.stringify(journal));
+  plugin.state.form.removeToolchain = true;
+
+  await plugin.previewCleanup(true);
+  await plugin.previewCleanup(true);
+  assert.equal(calls.filter((call) => /apk del|rm -rf/.test(call)).length, 0);
+  assert.ok(store.getItem(api.JOURNAL_KEY));
+  assert.match(plugin.state.log, /已生成清理计划/);
+});
+
+test("a stale plan only re-previews instead of deleting", async () => {
+  const { plugin, calls, store } = fakeMaintenancePlugin();
+  const journal = api.createJournal();
+  journal.apk = { nodejs: { preexisting: false, installedByUs: true, at: "" } };
+  store.setItem(api.JOURNAL_KEY, JSON.stringify(journal));
+  plugin.state.form.removeToolchain = true;
+
+  plugin.previewCleanup(true);
+  plugin.state.cleanup.armedAt = Date.now() - 20000; // pretend 20 s passed
+  await plugin.act("confirmCleanup");
+  assert.equal(calls.filter((call) => /apk del/.test(call)).length, 0);
+  assert.ok(store.getItem(api.JOURNAL_KEY));
+  assert.match(plugin.state.log, /计划已刷新/);
+});
+
+test("every tab and the sidebar render without throwing", () => {
+  const store = fakeStorage();
+  globalThis.localStorage = store;
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  const plugin = new api.AcodePlugin();
+  const nodes = [];
+  plugin.root = {
+    querySelector: () => null,
+    appendChild: (node) => nodes.push(node),
+    innerHTML: ""
+  };
+  plugin.state.form = {
+    projectDir: "/storage/emulated/0/Projects",
+    browserUrl: "http://127.0.0.1:5173",
+    port: "5173",
+    staticPort: "8080",
+    vueName: "demo",
+    commitMessage: "",
+    cloneUrl: "",
+    newRepoName: ""
+  };
+  plugin.state.env = { status: "unknown", level: "unknown", ready: false, detail: "尚未检测", headline: "", missing: [] };
+  for (const tab of ["home", "repo", "git", "vue", "preview", "maintenance", "compat"]) {
+    plugin.state.tab = tab;
+    assert.doesNotThrow(() => plugin.render(), tab + " tab must render");
+    assert.match(plugin.root.innerHTML, /agv-card/, tab + " should have cards");
+  }
+  // with detected capabilities, the preview tab must advertise what it can do
+  plugin.state.caps = { git: true, node: true, npm: true, python3: true, busybox: true };
+  plugin.state.capsMode = "alpine";
+  plugin.state.env = { status: "ready", level: "ok", ready: true, detail: "ok", headline: "环境就绪 · alpine", missing: [] };
+  plugin.state.tab = "preview";
+  plugin.render();
+  assert.match(plugin.root.innerHTML, /Node 工具链就绪/);
+  assert.match(plugin.root.innerHTML, /python3 -m http\.server/);
+
+  // sidebar
+  const listeners = {};
+  const container = {
+    innerHTML: "",
+    classList: { add() {} },
+    addEventListener(type, fn) { listeners[type] = fn; },
+    removeEventListener(type) { delete listeners[type]; },
+    appendChild() {},
+    querySelector() { return null; }
+  };
+  plugin.state.sidebarContainer = container;
+  assert.doesNotThrow(() => plugin.renderSidebar());
+  assert.match(container.innerHTML, /源代码管理/);
+  assert.match(container.innerHTML, /运行项目/);
+  assert.ok(nodes.length >= 1, "style node injected once");
 });
