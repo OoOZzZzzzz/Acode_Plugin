@@ -84,7 +84,7 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 3. 确认 `main` 分支和 zip 文件**已经 push 上去**。只 commit 没 push，或仓库刚建好还是空的，raw 链接都是 404。
 4. 路径要完整包含 `acode-git-vue-plugin/dist/acode-git-vue.zip`，目录大小写和文件名必须一致。
 5. 仓库或 zip 不是公开可访问时，按上面三种方案换成公开直链。
-6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `05de3b8eef12673e10207761380995412d2cd4fe7404e460ba38b200ed77aa5d`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
+6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `31a4a61994213fa30b8f89515a3734dc5613ed9e162a0c7ca41e88f41c944fde`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
 
 本仓库使用 MIT 协议，详见 `LICENSE`。
 
