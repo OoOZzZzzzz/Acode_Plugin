@@ -17,7 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.3.0";
+  var VERSION = "1.3.1";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var JOURNAL_KEY = PLUGIN_ID + ".journal";
@@ -502,27 +502,49 @@
 
   /* Turns raw capability flags into the single line the UI shows. Keeping this
    * pure makes "why is the banner red" answerable in a unit test. */
+  function parseKeyValues(text) {
+    var out = {};
+    String(text == null ? "" : text).split(/\r?\n/).forEach(function (line) {
+      var match = /^([A-Za-z0-9_]+)=(.*)$/.exec(line.trim());
+      if (match) out[match[1]] = match[2];
+    });
+    return out;
+  }
+
+  /* Turns raw capability flags into the single line the UI shows. Keeping this
+   * pure makes "why is the banner red" answerable in a unit test.
+   *
+   * `action` tells the UI what the primary button must do, because "git is
+   * missing" has three very different causes:
+   *   install  - the Alpine package is simply not installed (most common)
+   *   repair   - package present but the binary is not reachable (links/PATH)
+   *   terminal - the Alpine sandbox itself was never initialised
+   *   diagnose - none of the above, we need the raw output
+   */
   function summarizeEnvironment(input) {
     var data = input || {};
     var caps = data.caps || null;
+    var mode = data.mode || "unknown";
+    var packages = data.packages || null;
     if (!caps) {
       return {
         level: "unknown",
         headline: "尚未检测环境",
-        detail: "首次使用时自动检测，也可手动点「检测环境」",
+        detail: "首次使用会自动检测，也可手动点「检测环境」",
         missing: [],
-        installable: true
+        installable: true,
+        action: "detect"
       };
     }
     var missing = ["git", "node", "npm"].filter(function (key) { return !caps[key]; });
-    var mode = data.mode || "unknown";
     if (caps.git && caps.node && caps.npm) {
       return {
         level: "ok",
         headline: "环境就绪 · " + mode,
         detail: caps.python3 ? "git / node / npm / python3 全部可用" : "git / node / npm 可用；静态预览将用 BusyBox",
         missing: [],
-        installable: false
+        installable: false,
+        action: "none"
       };
     }
     if (caps.git) {
@@ -531,19 +553,50 @@
         headline: "部分可用 · " + mode,
         detail: "缺少 " + missing.join(" / ") + "，可一键安装工具链",
         missing: missing,
-        installable: true
+        installable: true,
+        action: "install"
+      };
+    }
+    if (packages && packages.git) {
+      return {
+        level: "blocked",
+        headline: "git 已安装但命令不可用",
+        detail: "包已存在却找不到 git 可执行文件，通常是 PATH 或符号链接问题：点「修复环境」重建链接，" +
+          "仍然失败就点「诊断」把原始输出发出来",
+        missing: missing,
+        installable: false,
+        action: "repair"
+      };
+    }
+    if (packages && packages.apk) {
+      return {
+        level: "blocked",
+        headline: "工具链未安装",
+        detail: "Alpine 可用，但 git / node / npm 还没装。点「安装工具链」执行 apk add（首次约 60 MB，需要联网）",
+        missing: missing,
+        installable: true,
+        action: "install"
+      };
+    }
+    if (data.terminalInstalled === false) {
+      return {
+        level: "blocked",
+        headline: "Alpine 终端未初始化",
+        detail: "先在 Acode 里打开一次终端，等它完成 Alpine 初始化，再回来安装工具链",
+        missing: missing,
+        installable: true,
+        action: "terminal"
       };
     }
     return {
       level: "blocked",
       headline: "命令行环境不可用",
-      detail: data.terminalInstalled === false
-        ? "未检测到 Alpine 终端：先在 Acode 终端里执行一次初始化"
-        : mode === "android"
-          ? "当前在 Android 系统环境执行；git / node 通常只在 Alpine 里，请在插件设置中启用 Alpine 沙箱"
-          : "Alpine 已安装但 git 不可用，点「修复环境」重建符号链接",
+      detail: mode === "android"
+        ? "当前在 Android 系统环境执行；git / node 只存在于 Alpine，请在插件设置里启用 Alpine 沙箱"
+        : "Alpine 已安装但 apk 也不可用，点「诊断」查看原始输出后再决定下一步",
       missing: missing,
-      installable: true
+      installable: true,
+      action: "diagnose"
     };
   }
 
@@ -828,6 +881,7 @@
       sidebarListeners: [],
       compat: null,
       portability: null,
+      diagnostics: null,
       journal: null,
       cleanup: null,
       logOpen: false,
@@ -1504,13 +1558,15 @@
     var summary = summarizeEnvironment({
       caps: this.state.caps,
       mode: env.mode,
-      terminalInstalled: env.terminalInstalled
+      terminalInstalled: env.terminalInstalled,
+      packages: (this.state.diagnostics && this.state.diagnostics.packages) || null
     });
     if (summary.level !== "unknown") {
       env.level = summary.level;
       env.headline = summary.headline;
       env.detail = summary.detail;
       env.missing = summary.missing;
+      env.action = summary.action || "none";
       env.ready = summary.level === "ok" || summary.level === "warn";
     }
     return summary;
@@ -1648,17 +1704,25 @@
         self.state.caps = result.caps;
         self.state.capsMode = result.mode;
         self.state.capsText = capabilityText(result.caps, result.mode);
-        self.setEnvState({
-          status: result.caps.git ? "ready" : result.caps.node ? "partial" : "blocked",
-          mode: result.mode,
-          links: links,
-          checkedAt: Date.now()
+        /* A missing binary has three causes (not installed / broken link / no
+         * sandbox). Ask apk before blaming anything, so the banner says the
+         * truth and the button does the right thing. */
+        var refine = (!result.caps.git && result.mode === "alpine")
+          ? self.diagnoseEnvironment()
+          : Promise.resolve(null);
+        return refine.then(function () {
+          self.setEnvState({
+            status: result.caps.git ? "ready" : result.caps.node ? "partial" : "blocked",
+            mode: result.mode,
+            links: links,
+            checkedAt: Date.now()
+          });
+          self.writeEnvCache();
+          self.logLine("[环境] " + self.state.env.headline + " · " + self.state.env.detail);
+          if (links.created) self.logLine("[环境] 已补建 " + links.created + " 个符号链接");
+          if (links.conflict) self.logLine("[环境] " + links.conflict + " 个链接被普通文件占用，已跳过（未删除任何文件）");
+          return self.state.env.ready;
         });
-        self.writeEnvCache();
-        self.logLine("[环境] " + self.state.env.headline + " · " + self.state.env.detail);
-        if (links.created) self.logLine("[环境] 已补建 " + links.created + " 个符号链接");
-        if (links.conflict) self.logLine("[环境] " + links.conflict + " 个链接被普通文件占用，已跳过（未删除任何文件）");
-        return self.state.env.ready;
       });
     }).catch(function (error) {
       self.state.caps = null;
@@ -1698,6 +1762,98 @@
 
   /* ---------- capability & toolchain ---------- */
 
+  /* Raw ground truth for when a probe disagrees with reality. Nothing here is
+   * inferred: the exact PREFIX, PATH and apk state are printed so a user can
+   * paste the output instead of guessing. */
+  AcodePlugin.prototype.diagnoseEnvironment = function () {
+    var self = this;
+    var executor = this.executor();
+    if (!executor || typeof executor.execute !== "function") {
+      this.state.diagnostics = { raw: "", error: "Executor 不可用", packages: {}, at: Date.now() };
+      return Promise.resolve(this.state.diagnostics);
+    }
+    var command =
+      "echo PREFIX=$PREFIX; echo PATH=$PATH; " +
+      "command -v apk >/dev/null 2>&1 && echo apk=1 || echo apk=0; " +
+      "command -v git >/dev/null 2>&1 && echo gitbin=1 || echo gitbin=0; " +
+      apkPresenceCommand(TOOL_PACKAGES);
+    return Promise.resolve().then(function () {
+      return executor.execute(command, self.state.env.mode !== "android");
+    }).then(function (text) {
+      var flags = parseFlags(text);
+      var values = parseKeyValues(text);
+      var diagnostics = {
+        raw: String(text || ""),
+        prefix: values.PREFIX || "",
+        path: values.PATH || "",
+        packages: flags,
+        at: Date.now()
+      };
+      self.state.diagnostics = diagnostics;
+      return diagnostics;
+    }).catch(function (error) {
+      self.state.diagnostics = {
+        raw: "",
+        error: error && error.message ? error.message : String(error),
+        packages: {},
+        at: Date.now()
+      };
+      return self.state.diagnostics;
+    });
+  };
+
+  /* The docs recommend a visible terminal for anything long-running, so the
+   * install path offers both: streaming via Executor, and a real terminal tab
+   * where the user can watch apk and answer prompts. */
+  AcodePlugin.prototype.openInstallTerminal = function () {
+    var self = this;
+    var terminal = this.safeRequire("terminal");
+    var command = apkInstallCommand(TOOL_PACKAGES);
+    function open() {
+      if (terminal && typeof terminal.createServer === "function") {
+        return terminal.createServer({ name: "Git + Vue 安装" });
+      }
+      if (terminal && typeof terminal.create === "function") {
+        return terminal.create({ name: "Git + Vue 安装", serverMode: true });
+      }
+      if (self.acode && typeof self.acode.exec === "function") {
+        self.acode.exec("new-terminal");
+        return null;
+      }
+      throw new Error("当前 Acode 没有 Terminal API，请手动打开终端并粘贴：\n" + command);
+    }
+    self.logLine("[安装] 在可见终端里执行：" + command);
+    return Promise.resolve().then(open).then(function (instance) {
+      var id = instance && (instance.id || (instance.file && instance.file.id));
+      if (id == null) return null;
+      if (terminal && typeof terminal.write === "function") {
+        return terminal.write(String(id), command + "\r");
+      }
+      return null;
+    }).catch(function (error) {
+      self.logLine("[安装] 打开终端失败：" + (error && error.message ? error.message : error));
+      throw error;
+    });
+  };
+
+  AcodePlugin.prototype.logDiagnostics = function () {
+    var diagnostics = this.state.diagnostics;
+    if (!diagnostics) {
+      this.logLine("[诊断] 还没有数据，先点「诊断」");
+      return;
+    }
+    this.logLine("[诊断] PREFIX=" + (diagnostics.prefix || "(空)"));
+    this.logLine("[诊断] PATH=" + (diagnostics.path || "(空)"));
+    if (diagnostics.error) this.logLine("[诊断] 错误：" + diagnostics.error);
+    Object.keys(diagnostics.packages || {}).forEach(function (name) {
+      this.logLine("[诊断] " + name + "=" + (diagnostics.packages[name] ? "1" : "0"));
+    }, this);
+    if (diagnostics.raw) {
+      this.logLine("[诊断] 原始输出：");
+      this.logLine(diagnostics.raw.trim());
+    }
+  };
+
   AcodePlugin.prototype.installTools = function () {
     var self = this;
     return this.withBusy(function () {
@@ -1707,16 +1863,16 @@
       }
       return self.ensureEnvironment(true).then(function () {
         if (self.state.env.mode !== "alpine") {
-          throw new Error("Alpine 终端尚未初始化：请先在 Acode 中打开一次终端完成初始化，再回来安装");
+          throw new Error("Alpine 尚未初始化：请先在 Acode 里打开一次终端完成初始化，再回来安装");
         }
-        self.logLine("> 先读取已安装的包，避免把原本就有的当成自己装的");
+        self.logLine("> 读取已安装的包，避免把原本就有的当成自己装的");
         return Promise.resolve().then(function () {
           return executor.execute(apkPresenceCommand(TOOL_PACKAGES), self.useAlpine());
         }).then(function (text) {
           var presence = parseFlags(text);
           var known = Object.keys(presence).length;
           if (!known) {
-            throw new Error("无法确认工具链是否已安装，为避免误删已取消操作。请确认 apk 可用后重试");
+            throw new Error("无法读取 apk 包状态（可能 apk 不可用），已取消安装以免误删。可点「在终端中安装」手动执行");
           }
           var journal = recordApkSnapshot(self.readJournal(), presence);
           var missing = TOOL_PACKAGES.filter(function (name) { return !presence[name]; });
@@ -1729,22 +1885,30 @@
           self.state.journal = journal;
           self.writeJournal(journal);
           if (!missing.length) {
-            self.logLine("[工具链] 已经全部安装，无需重复安装");
-            return null;
+            self.logLine("[工具链] 包已全部安装，重新检测");
+            return self.detect(false);
           }
           self.logLine("[工具链] 待安装：" + missing.join(" ") + "（已登记到安装台账，「维护」页可一键清除）");
           return Promise.resolve().then(function () {
             return executor.start(apkInstallCommand(missing), function (type, data) {
               if (type === "exit") {
-                self.logLine("[工具链] apk 退出码 " + data + "，正在重新检测");
-                self.detect(false);
+                var code = String(data).trim();
+                self.logLine("[工具链] apk 退出码 " + code);
+                if (code === "0") {
+                  self.detect(false);
+                } else {
+                  self.logLine("[工具链] 安装失败（退出码 " + code + "），正在打开可见终端复现该命令，方便看完整报错");
+                  Promise.resolve(self.openInstallTerminal()).catch(function (error) {
+                    self.logLine("[工具链] 无法自动打开终端：" + (error && error.message ? error.message : error));
+                  });
+                }
                 return;
               }
               self.logLine(String(data));
-            }, self.useAlpine());
+            }, true);
           }).then(function (uuid) {
             self.state.installUuid = uuid;
-            self.logLine("[工具链] 安装进行中，完成后会自动重新检测");
+            self.logLine("[工具链] 安装进行中，完成后会自动重新检测；若失败请用「在终端中安装」查看原因");
           });
         });
       });
@@ -2572,6 +2736,86 @@
 
   /* ---------- browser ---------- */
 
+  /* ---------- one-click Vue ---------- */
+
+  AcodePlugin.prototype.waitFor = function (check, timeoutMs, intervalMs) {
+    var deadline = Date.now() + (timeoutMs || 30000);
+    function loop() {
+      return Promise.resolve().then(check).then(function (ok) {
+        if (ok) return true;
+        if (Date.now() > deadline) return false;
+        return new Promise(function (resolve) {
+          setTimeout(resolve, intervalMs || 2000);
+        }).then(loop);
+      });
+    }
+    return loop();
+  };
+
+  /* Vite prints its URL before the port accepts connections, so poll the port
+   * itself instead of trusting the log line order. */
+  AcodePlugin.prototype.waitForHttp = function (url, timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 45000);
+    function attempt() {
+      return Promise.resolve().then(function () {
+        return fetch(url, { mode: "no-cors", cache: "no-store" });
+      }).then(function () {
+        return true;
+      }).catch(function () {
+        if (Date.now() > deadline) return false;
+        return new Promise(function (resolve) {
+          setTimeout(resolve, 1000);
+        }).then(attempt);
+      });
+    }
+    return attempt();
+  };
+
+  /* Install dependencies only when they are missing, start the dev server, wait
+   * until the port answers, then open the preview. One button, no babysitting. */
+  AcodePlugin.prototype.oneClickVue = function () {
+    var self = this;
+    return this.withBusy(function () {
+      var dir = normalizePath(self.state.form.projectDir) || self.config.projectDir;
+      var port = parsePort(self.state.form.port, self.config.port);
+      return self.requireTools(["node", "npm"]).then(function () {
+        return self.run("[ -f " + shq(joinPath(dir, "package.json")) + " ] && echo 1 || echo 0");
+      }).then(function (output) {
+        if (String(output || "").trim() !== "1") {
+          throw new Error("当前目录没有 package.json：先创建 Vue 项目，或把项目目录切到项目根目录");
+        }
+        return self.run("[ -d " + shq(joinPath(dir, "node_modules")) + " ] && echo 1 || echo 0");
+      }).then(function (output) {
+        if (String(output || "").trim() === "1") return true;
+        self.logLine("[一键启动] 未发现 node_modules，先安装依赖（首次较慢，请保持前台）");
+        return self.npmInstall().then(function () {
+          return self.waitFor(function () {
+            return self.run("[ -d " + shq(joinPath(dir, "node_modules")) + " ] && echo 1 || echo 0")
+              .then(function (value) { return String(value || "").trim() === "1"; })
+              .catch(function () { return false; });
+          }, 600000, 3000);
+        });
+      }).then(function (installed) {
+        if (installed !== true) {
+          throw new Error("依赖安装超时（10 分钟）：请到「在终端中安装」或终端里手动执行 npm install");
+        }
+        return self.state.devUuid ? Promise.resolve(true) : self.startDev();
+      }).then(function () {
+        var url = "http://127.0.0.1:" + port;
+        self.logLine("[一键启动] 等待 " + url + " 响应…");
+        return self.waitForHttp(url, 60000).then(function (ready) {
+          if (!ready) {
+            self.logLine("[一键启动] 端口 60 秒内没有响应：可能端口被占用或 Vite 启动失败，看下方日志");
+          } else {
+            self.logLine("[一键启动] 服务已就绪");
+          }
+          self.state.form.browserUrl = url;
+          return self.openBrowser(url, "Vite 预览");
+        });
+      });
+    });
+  };
+
   AcodePlugin.prototype.openBrowser = function (url, title) {
     var self = this;
     var webview = this.acode.require("webview");
@@ -2920,6 +3164,22 @@
         });
       },
       installTools: function (self) { return self.installTools(); },
+      installInTerminal: function (self) {
+        return self.withBusy(function () {
+          return self.openInstallTerminal().then(function () {
+            self.logLine("[安装] 终端里 apk 结束后，回「概览」点「检测环境」");
+          });
+        });
+      },
+      diagnose: function (self) {
+        return self.withBusy(function () {
+          return self.diagnoseEnvironment().then(function () {
+            self.logDiagnostics();
+            self.render();
+          });
+        });
+      },
+      oneClickVue: function (self) { return self.oneClickVue(); },
       dismissError: function (self) { self.state.lastError = ""; self.render(); return Promise.resolve(); },
       reloadJournal: function (self) {
         self.loadJournal();
@@ -3160,8 +3420,10 @@
       "</div>" +
       '<div class="agv-actions">' +
       '<button type="button" class="agv-btn" data-action="detect">检测环境</button>' +
-      '<button type="button" class="agv-btn" data-action="fixEnv">修复环境</button>' +
       '<button type="button" class="agv-btn primary" data-action="installTools">一键安装工具链</button>' +
+      '<button type="button" class="agv-btn" data-action="installInTerminal">在终端中安装</button>' +
+      '<button type="button" class="agv-btn" data-action="fixEnv">修复链接</button>' +
+      '<button type="button" class="agv-btn" data-action="diagnose">诊断</button>' +
       "</div>" +
       '<p class="agv-hint">git / node / npm 装在 Acode 的 Alpine 终端里。若四项全缺，先在 Acode 终端打开一次完成初始化，再回来安装。' +
       (owned.length ? "本插件已登记安装：" + escapeHtml(owned.join(" / ")) + "。" : "") +
@@ -3295,6 +3557,7 @@
         "<span>安装依赖与启动 dev server 都需要它们，先到「概览」页一键安装工具链</span></div></div>") +
       this.field("port", "开发服务器端口", "number", { placeholder: "5173", test: "port" }) +
       '<div class="agv-actions">' +
+      '<button type="button" class="agv-btn primary" data-action="oneClickVue">一键启动</button>' +
       '<button type="button" class="agv-btn" data-action="npmInstall">安装依赖</button>' +
       '<button type="button" class="agv-btn primary" data-action="startDev">启动开发服务器</button>' +
       '<button type="button" class="agv-btn" data-action="stopDev">停止</button>' +
@@ -3331,7 +3594,8 @@
           "Vite 预览需要 node + npm，先到「概览」页安装工具链；Git 与静态预览不受影响</span></div></div>") +
       this.field("port", "端口", "number", { placeholder: "5173", test: "port" }) +
       '<div class="agv-actions">' +
-      '<button type="button" class="agv-btn primary" data-action="previewVue">启动并预览</button>' +
+      '<button type="button" class="agv-btn primary" data-action="oneClickVue">一键启动并预览</button>' +
+      '<button type="button" class="agv-btn" data-action="previewVue">仅启动并预览</button>' +
       '<button type="button" class="agv-btn" data-action="startDev">仅启动</button>' +
       '<button type="button" class="agv-btn" data-action="stopDev">停止</button>' +
       "</div>" +

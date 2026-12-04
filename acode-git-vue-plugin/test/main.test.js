@@ -589,9 +589,34 @@ test("environment summary distinguishes unknown, partial and blocked", () => {
   assert.equal(partial.installable, true);
   const blocked = api.summarizeEnvironment({ caps: {}, mode: "alpine", terminalInstalled: true });
   assert.equal(blocked.level, "blocked");
-  assert.match(blocked.detail, /符号链接/);
+  // no package data yet: ask for a diagnosis rather than guessing
+  assert.equal(blocked.action, "diagnose");
+
+  // the real-world case this plugin got wrong: package simply not installed
+  const notInstalled = api.summarizeEnvironment({
+    caps: {},
+    mode: "alpine",
+    terminalInstalled: true,
+    packages: { apk: true, git: false, nodejs: false, npm: false }
+  });
+  assert.equal(notInstalled.action, "install");
+  assert.equal(notInstalled.installable, true);
+  assert.match(notInstalled.detail, /apk add/);
+
+  // package installed but the binary is unreachable: links / PATH
+  const linkBroken = api.summarizeEnvironment({
+    caps: {},
+    mode: "alpine",
+    terminalInstalled: true,
+    packages: { apk: true, git: true, nodejs: true }
+  });
+  assert.equal(linkBroken.action, "repair");
+  assert.equal(linkBroken.installable, false);
+  assert.match(linkBroken.detail, /PATH/);
+
   const noTerminal = api.summarizeEnvironment({ caps: {}, mode: "", terminalInstalled: false });
-  assert.match(noTerminal.detail, /Alpine 终端/);
+  assert.equal(noTerminal.action, "terminal");
+  assert.match(noTerminal.detail, /Alpine 初始化|打开一次终端/);
 });
 
 test("capability text reports every tool", () => {
@@ -879,4 +904,116 @@ test("every tab and the sidebar render without throwing", () => {
   assert.match(container.innerHTML, /源代码管理/);
   assert.match(container.innerHTML, /运行项目/);
   assert.ok(nodes.length >= 1, "style node injected once");
+});
+
+function fakeEnvPlugin(executorExecute) {
+  const store = fakeStorage();
+  globalThis.localStorage = store;
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  globalThis.Terminal = { async isInstalled() { return true; } };
+  const calls = [];
+  globalThis.Executor = {
+    async execute(command, alpine) {
+      calls.push({ command, alpine });
+      return executorExecute(command, alpine);
+    },
+    async start() { return "uuid"; },
+    async stop() { return "ok"; }
+  };
+  const plugin = new api.AcodePlugin();
+  plugin.root = { querySelector: () => null, appendChild() {}, innerHTML: "" };
+  plugin.secrets = { get: async () => "", set: async () => {}, remove: async () => {} };
+  plugin.render = () => {};
+  plugin.renderSidebar = () => {};
+  return { plugin, calls };
+}
+
+test("a missing apk package is reported as 'not installed', not as a broken link", async () => {
+  const { plugin } = fakeEnvPlugin((command) => {
+    if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return 'ln -s "/n/a.so" "$PREFIX/a.so"';
+    if (/echo L0/.test(command)) return "L0=1";
+    if (/echo PREFIX=/.test(command)) {
+      return "PREFIX=/data/user/0/acode/files/usr\nPATH=/usr/bin:/bin\napk=1\ngitbin=0\ngit=0\nnodejs=0\nnpm=0\npython3=0";
+    }
+    if (/command -v git/.test(command)) return "git=0\nnode=0\nnpm=0\npython3=0\nbusybox=1";
+    if (/apk info -e/.test(command)) {
+      return "PREFIX=/data/user/0/acode/files/usr\nPATH=/usr/bin:/bin\napk=1\ngitbin=0\ngit=0\nnodejs=0\nnpm=0\npython3=0";
+    }
+    return "";
+  });
+  await plugin.ensureEnvironment();
+  assert.equal(plugin.state.env.action, "install");
+  assert.equal(plugin.state.env.headline, "工具链未安装");
+  assert.equal(plugin.state.diagnostics.packages.apk, true);
+  assert.equal(plugin.state.diagnostics.prefix, "/data/user/0/acode/files/usr");
+
+  plugin.state.tab = "home";
+  delete plugin.render;
+  plugin.render();
+  assert.match(plugin.root.innerHTML, /data-action="installTools"/);
+  assert.match(plugin.root.innerHTML, /data-action="diagnose"/);
+  assert.doesNotMatch(plugin.root.innerHTML, /data-action="fixEnv">修复环境/);
+});
+
+test("a package that exists but has no binary is reported as a link/PATH problem", async () => {
+  const { plugin } = fakeEnvPlugin((command) => {
+    if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return 'ln -s "/n/a.so" "$PREFIX/a.so"';
+    if (/echo L0/.test(command)) return "L0=1";
+    if (/echo PREFIX=/.test(command)) return "PREFIX=/data/x\nPATH=/usr/bin\napk=1\ngitbin=0\ngit=1\nnodejs=1\nnpm=1\npython3=1";
+    if (/command -v git/.test(command)) return "git=0\nnode=0\nnpm=0\npython3=0\nbusybox=1";
+    if (/apk info -e/.test(command)) return "apk=1\ngitbin=0\ngit=1\nnodejs=1\nnpm=1\npython3=1";
+    return "";
+  });
+  await plugin.ensureEnvironment();
+  assert.equal(plugin.state.env.action, "repair");
+  assert.match(plugin.state.env.detail, /PATH/);
+  plugin.state.tab = "home";
+  delete plugin.render;
+  plugin.render();
+  assert.match(plugin.root.innerHTML, /data-action="fixEnv"/);
+});
+
+test("diagnostics never invent data and print the raw probe output", async () => {
+  const { plugin } = fakeEnvPlugin((command) => {
+    if (/echo PREFIX/.test(command)) {
+      return "PREFIX=/data/x\nPATH=/usr/bin\napk=1\ngitbin=0\ngit=1\nnodejs=0\nnpm=0\npython3=0";
+    }
+    return "";
+  });
+  plugin.state.env.mode = "alpine";
+  const diag = await plugin.diagnoseEnvironment();
+  assert.equal(diag.prefix, "/data/x");
+  assert.equal(diag.packages.git, true);
+  assert.equal(diag.packages.nodejs, false);
+  plugin.logDiagnostics();
+  assert.match(plugin.state.log, /PREFIX=\/data\/x/);
+  assert.match(plugin.state.log, /git=1/);
+});
+
+test("one-click install opens a visible terminal and types the apk command", async () => {
+  const { plugin } = fakeEnvPlugin(() => "");
+  const written = [];
+  let created = null;
+  plugin.acode = {
+    require: (name) => {
+      if (name === "terminal") {
+        return {
+          createServer: async (options) => {
+            created = options;
+            return { id: "term-1" };
+          },
+          write: async (id, data) => {
+            written.push({ id, data });
+            return "ok";
+          }
+        };
+      }
+      throw new Error("unexpected " + name);
+    }
+  };
+  await plugin.openInstallTerminal();
+  assert.equal(created.name, "Git + Vue 安装");
+  assert.equal(written.length, 1);
+  assert.equal(written[0].id, "term-1");
+  assert.match(written[0].data, /^apk update && apk add --no-cache git nodejs npm python3\r$/);
 });
