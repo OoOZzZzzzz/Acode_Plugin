@@ -149,6 +149,14 @@ def make_icon(path: Path, force: bool = True) -> None:
 # Manifest / build
 # --------------------------------------------------------------------------- #
 
+def ensure_lf(name: str) -> None:
+    """Windows-default writers silently turn sources into CRLF, which makes the
+    committed file, the readme checksum and the zip disagree byte for byte."""
+    data = (HERE / name).read_bytes()
+    if bytes([13, 10]) in data:
+        raise SystemExit(f"{name} 含 CRLF，请先转换为 LF（仓库使用 eol=lf）")
+
+
 def source_version() -> str:
     text = (HERE / "main.js").read_text(encoding="utf-8")
     match = re.search(r'var VERSION = "([^"]+)"', text)
@@ -174,6 +182,8 @@ def validate_manifest() -> dict:
         if not (HERE / value).is_file():
             raise SystemExit(f"plugin.json files 中的文件不存在: {value}")
 
+    ensure_lf("main.js")
+    ensure_lf("readme.md")
     version = source_version()
     if version != manifest["version"]:
         raise SystemExit(

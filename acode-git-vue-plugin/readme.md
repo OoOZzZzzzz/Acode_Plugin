@@ -10,7 +10,7 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 
 Acode → 设置 → 插件 → `+` → **REMOTE** → 粘贴上面这行 → 安装。
 
-- 当前版本：**1.3.2**（安装后插件标题栏会显示内置版本号，可对照）
+- 当前版本：**1.3.3**（安装后插件标题栏会显示内置版本号，可对照）
 - 更新方式：手机端**先卸载旧插件**，再用同一个地址重装（Acode 对 REMOTE 安装的插件不提示更新）
 - 卸载前请先进插件的「维护」页执行一次清理，否则本插件装过的 Alpine 包会留在系统里
 - 该链接要求仓库 public；private 仓库请用下文的 LOCAL 安装或公开静态托管
@@ -84,7 +84,7 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 3. 确认 `main` 分支和 zip 文件**已经 push 上去**。只 commit 没 push，或仓库刚建好还是空的，raw 链接都是 404。
 4. 路径要完整包含 `acode-git-vue-plugin/dist/acode-git-vue.zip`，目录大小写和文件名必须一致。
 5. 仓库或 zip 不是公开可访问时，按上面三种方案换成公开直链。
-6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `31a4a61994213fa30b8f89515a3734dc5613ed9e162a0c7ca41e88f41c944fde`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
+6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `bbfd9b272df5718fea0be76d6e57131fa3d035cc161590ecc18b3a89ced6f258`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
 
 本仓库使用 MIT 协议，详见 `LICENSE`。
 
@@ -104,7 +104,7 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 
 概览页的状态卡只有四种：`尚未检测`（灰）、`正在检测`（转圈）、`部分可用`（黄，缺 node/npm）、`命令行环境不可用`（红）。「预览」页不会拿 Git 环境来卡你：Vite 预览只看 node+npm，静态预览只看 python3/busybox，缺什么就在那张卡片里写清楚。
 
-红色横幅现在只有一个主按钮：**一键修好**。它会依次检查 Alpine 是否装好 → 重建缺失符号链接 → 找 `apk`（先 `command -v apk`，再 `/sbin/apk`、`/usr/bin/apk`）→ 安装缺少的包 → 自动重测；彻底没戏时会自动打开可见终端，把报错暴露出来。
+红色提示条现在**每个页签顶部都有**（只要环境未就绪），不用去「概览」找按钮。主按钮：**一键修好**；旁边是「安装工具链」（同一个动作）、「诊断」、「在终端中安装」。它会依次检查 Alpine 是否装好 → 重建缺失符号链接 → 找 `apk`（先 `command -v apk`，再 `/sbin/apk`、`/usr/bin/apk`）→ 安装缺少的包 → 自动重测；彻底没戏时会自动打开可见终端，把报错暴露出来。
 
 横幅标题仍会告诉你卡在哪一层，只是**不再需要你判断该按哪个**：
 

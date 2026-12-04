@@ -17,7 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.3.2";
+  var VERSION = "1.3.3";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var JOURNAL_KEY = PLUGIN_ID + ".journal";
@@ -1206,6 +1206,8 @@
     var handlers = {
       refresh: function () { return self.refreshGit(); },
       fixEnv: function () { return self.detect(false); },
+      oneTapFix: function () { return self.oneTapFix(); },
+      installTools: function () { return self.installTools(); },
       localCommit: function () { return self.localCommit(); },
       push: function () { return self.sidebarPush(); },
       pull: function () { return self.sidebarPull(); },
@@ -1242,13 +1244,13 @@
         }).join("")
       : '<div class="ags-empty">工作区干净，没有改动</div>';
     var env = this.state.env;
-    var envLine = env.status === "blocked"
-      ? '<div class="ags-env">命令行环境不可用 · ' +
-        '<button type="button" data-saction="fixEnv">修复</button></div>'
-      : env.level === "warn"
-        ? '<div class="ags-env warn">缺少 ' + escapeHtml((env.missing || []).join(" / ")) +
-          " · 到主面板安装工具链</div>"
-        : "";
+    var envLine = !env.ready
+      ? '<div class="ags-env">' +
+        '<span>' + escapeHtml(env.headline || "环境未就绪") + "</span> " +
+        '<button type="button" data-saction="oneTapFix">一键修好</button>' +
+        '<button type="button" data-saction="installTools">装工具链</button>' +
+        "</div>"
+      : "";
     container.innerHTML =
       '<div class="ags">' +
       '<div class="ags-head"><strong>源代码管理</strong>' +
@@ -3814,6 +3816,31 @@
     );
   };
 
+  /* Shown above the content on EVERY tab until the environment is truly ready.
+   * A user should never have to guess where the install button lives. */
+  AcodePlugin.prototype.envActionBar = function () {
+    var env = this.state.env || {};
+    if (env.status === "ready" && env.level === "ok") return "";
+    var bad = env.status === "blocked";
+    var checking = env.status === "checking";
+    var title = checking ? "正在检测环境…" : env.headline || "尚未检测环境";
+    var detail = checking
+      ? "几秒后自动完成"
+      : env.detail || "点「一键修好」会依次检查 Alpine、修复链接、定位 apk 并安装缺少的包";
+    var buttons =
+      '<button type="button" class="agv-btn primary" data-action="oneTapFix">一键修好</button>' +
+      '<button type="button" class="agv-btn" data-action="installTools">安装工具链</button>' +
+      '<button type="button" class="agv-btn" data-action="diagnose">诊断</button>' +
+      '<button type="button" class="agv-btn" data-action="installInTerminal">在终端中安装</button>';
+    return (
+      '<div class="agv-status ' + (bad ? "bad" : "warn") + '" style="margin:0 4px 10px;flex-wrap:wrap">' +
+      '<i class="agv-dot ' + (bad ? "bad" : "") + '"></i>' +
+      '<div class="agv-status-text"><b>' + escapeHtml(title) + "</b><span>" +
+      escapeHtml(detail).replace(/\n/g, "<br />") + "</span></div>" +
+      '<div class="agv-actions" style="margin:0;flex:0 0 auto">' + buttons + "</div></div>"
+    );
+  };
+
   AcodePlugin.prototype.render = function () {
     if (!this.root || typeof this.root.innerHTML === "undefined") return;
     var content = {
@@ -3828,16 +3855,7 @@
     var env = this.state.env;
     /* Only a measured, real blockage gets a banner. "unknown" and "checking"
      * stay silent so a fresh install never opens on a scary red bar. */
-    var banner = env.status === "blocked"
-      ? '<div class="agv-status bad" style="margin:0 4px 10px"><i class="agv-dot bad"></i>' +
-        '<div class="agv-status-text"><b>' + escapeHtml(env.headline || "环境不可用") + "</b><span>" +
-        escapeHtml(env.detail || "") + "</span></div>" +
-'<div class="agv-actions" style="margin:0;flex:0 0 auto">' +
-        '<button type="button" class="agv-btn primary" data-action="oneTapFix">一键修好</button>' +
-        '<button type="button" class="agv-btn" data-action="installInTerminal">在终端中安装</button>' +
-        '<button type="button" class="agv-btn" data-action="diagnose">诊断</button>' +
-        "</div></div>"
-      : "";
+    var banner = this.envActionBar();
     this.root.innerHTML =
       '<div class="agv">' +
       '<div class="agv-head"><div class="agv-title">Git + Vue Studio<small>v' + VERSION + "</small></div>" +
