@@ -1073,8 +1073,11 @@ test("one-tap fix repairs, installs with the discovered apk and records it", asy
 
   await plugin.oneTapFix();
   assert.equal(started.length, 1);
-  assert.match(started[0], /^export PATH=/);
-  assert.match(started[0], /'\/sbin\/apk' update && '\/sbin\/apk' add --no-cache git nodejs npm python3$/);
+  // Acode's alpine mode execs the command as argv, so it must arrive as one
+  // argument to `sh -c`; anything else dies with exit code 127.
+  assert.match(started[0], /^sh -c '/);
+  assert.ok(started[0].includes("add --no-cache git nodejs npm python3"));
+  assert.ok(started[0].includes("/sbin/apk"));
   const journal = JSON.parse(store.getItem(api.JOURNAL_KEY));
   assert.equal(journal.apk.git.installedByUs, true);
   assert.equal(journal.apk.git.preexisting, false);
@@ -1134,4 +1137,42 @@ test("diagnostics summary is human readable and shows the apk path", async () =>
   assert.match(text, /apk=\/sbin\/apk/);
   assert.match(text, /git=0/);
   assert.equal(plugin.diagnosticsSummary !== undefined, true);
+});
+
+test("sandboxed commands are wrapped for Acode's argv-style alpine exec", async () => {
+  const calls = [];
+  globalThis.Executor = {
+    async execute(command, alpine) {
+      calls.push({ command, alpine });
+      return "ok";
+    },
+    async start(command, _onData, alpine) {
+      calls.push({ command, alpine, started: true });
+      return "uuid";
+    },
+    async stop() { return "ok"; }
+  };
+  const plugin = new api.AcodePlugin();
+  plugin.state.env = { status: "ready", level: "ok", ready: true, mode: "alpine", detail: "ok" };
+
+  await plugin.runWith("command -v git && echo git=1", true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].alpine, true);
+  assert.match(calls[0].command, /^sh -c '/);
+  assert.ok(calls[0].command.includes("command -v git && echo git=1"));
+  assert.ok(calls[0].command.includes("export PATH="));
+  // exactly one closing quote at the end: the inner command must be one argv
+  assert.ok(calls[0].command.endsWith("'"));
+  assert.equal((calls[0].command.match(/^sh -c '/).length || 0), 1);
+
+  // host commands stay untouched
+  await plugin.runWith("ls /sdcard", false);
+  assert.equal(calls[1].command, "ls /sdcard");
+  assert.equal(calls[1].alpine, false);
+
+  // long-running processes go through the same wrapper
+  await plugin.start("npm run dev", function () {});
+  assert.equal(calls[2].alpine, true);
+  assert.match(calls[2].command, /^sh -c '/);
+  assert.ok(calls[2].command.includes("npm run dev"));
 });

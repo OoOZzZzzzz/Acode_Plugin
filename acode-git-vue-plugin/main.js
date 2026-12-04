@@ -17,7 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.3.3";
+  var VERSION = "1.3.4";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var JOURNAL_KEY = PLUGIN_ID + ".journal";
@@ -1451,13 +1451,21 @@
     });
   };
 
+  /* Acode implements `alpine` mode as
+   *   sh -c "source $PREFIX/init-sandbox.sh <cmd>"
+   * and init-sandbox.sh ends with
+   *   $PROOT $ARGS /bin/sh $PREFIX/init-alpine.sh "$@"
+   * while init-alpine.sh ends with `exec "$@"`. The command therefore arrives as
+   * argv, so a shell line like `command -v git` is looked up as a *program*
+   * named `command` and dies with exit code 127. Wrapping it in `sh -c '...'`
+   * turns it back into argv = [sh, -c, whole-line]. */
   AcodePlugin.prototype.runWith = function (command, alpine) {
     var executor = this.executor();
     if (!executor || typeof executor.execute !== "function") {
       throw new Error("Acode Executor 不可用：请升级 Acode 或检查终端组件是否启用");
     }
-    var text = !!alpine ? alpinePrologue() + command : command;
-    return executor.execute(text, !!alpine);
+    if (!alpine) return executor.execute(command, false);
+    return executor.execute("sh -c " + shq(alpinePrologue() + command), true);
   };
 
   AcodePlugin.prototype.useAlpine = function () {
@@ -1473,8 +1481,9 @@
     if (!executor || typeof executor.start !== "function") {
       throw new Error("Acode Executor 不可用：无法启动后台进程");
     }
-    var text = this.useAlpine() ? alpinePrologue() + command : command;
-    return executor.start(text, onData, this.useAlpine());
+    var alpine = this.useAlpine();
+    var text = alpine ? "sh -c " + shq(alpinePrologue() + command) : command;
+    return executor.start(text, onData, alpine);
   };
 
   AcodePlugin.prototype.logLine = function (line) {
@@ -1607,7 +1616,7 @@
 
     function attempt(alpine) {
       return Promise.resolve().then(function () {
-        return executor.execute(command, alpine);
+        return self.runWith(command, alpine);
       }).then(function (text) {
         return parseCapabilities(text);
       }).catch(function (error) {
@@ -1808,7 +1817,7 @@
       "command -v git >/dev/null 2>&1 && echo gitbin=1 || echo gitbin=0; " +
       apkPresenceCommand(TOOL_PACKAGES);
     return Promise.resolve().then(function () {
-      return executor.execute(command, self.state.env.mode !== "android");
+      return self.runWith(command, self.state.env.mode !== "android");
     }).then(function (text) {
       var flags = parseFlags(text);
       var values = parseKeyValues(text);
@@ -1929,7 +1938,12 @@
           }
           self.logLine("[工具链] 待安装：" + missing.join(" ") + "（已登记到安装台账，「维护」页可一键清除）");
           return Promise.resolve().then(function () {
-            return executor.start(alpinePrologue() + apkInstallCommand(missing, apkPath), function (type, data) {
+            /* init-alpine.sh tries to install its own requirements on every
+             * sandboxed command; installing them once keeps later runs fast.
+             * They are deliberately NOT journaled: Acode's terminal needs them. */
+            var command = apkInstallCommand(missing, apkPath) +
+              "; " + apkBinary(apkPath) + " add --no-cache bash command-not-found tzdata wget || true";
+            return self.start(command, function (type, data) {
               if (type === "exit") {
                 var code = String(data).trim();
                 self.logLine("[工具链] apk 退出码 " + code);
@@ -1944,7 +1958,7 @@
                 return;
               }
               self.logLine(String(data));
-            }, true);
+            });
           }).then(function (uuid) {
             self.state.installUuid = uuid;
             self.logLine("[工具链] 安装进行中，完成后会自动重新检测；若失败请用「在终端中安装」查看原因");

@@ -10,7 +10,7 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 
 Acode → 设置 → 插件 → `+` → **REMOTE** → 粘贴上面这行 → 安装。
 
-- 当前版本：**1.3.3**（安装后插件标题栏会显示内置版本号，可对照）
+- 当前版本：**1.3.4**（安装后插件标题栏会显示内置版本号，可对照）
 - 更新方式：手机端**先卸载旧插件**，再用同一个地址重装（Acode 对 REMOTE 安装的插件不提示更新）
 - 卸载前请先进插件的「维护」页执行一次清理，否则本插件装过的 Alpine 包会留在系统里
 - 该链接要求仓库 public；private 仓库请用下文的 LOCAL 安装或公开静态托管
@@ -84,7 +84,7 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 3. 确认 `main` 分支和 zip 文件**已经 push 上去**。只 commit 没 push，或仓库刚建好还是空的，raw 链接都是 404。
 4. 路径要完整包含 `acode-git-vue-plugin/dist/acode-git-vue.zip`，目录大小写和文件名必须一致。
 5. 仓库或 zip 不是公开可访问时，按上面三种方案换成公开直链。
-6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `bbfd9b272df5718fea0be76d6e57131fa3d035cc161590ecc18b3a89ced6f258`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
+6. 校验方式：解压后 `main.js` 的 SHA-256 应为 `fc1cc3440e894bcd282bc76ee12c437442d103ab45ec1109cd8a05803486e43e`。如果对不上，说明 URL 指错了地方或下载到了旧版本。
 
 本仓库使用 MIT 协议，详见 `LICENSE`。
 
@@ -116,9 +116,9 @@ https://raw.githubusercontent.com/OoOZzZzzzz/Acode_Plugin/main/acode-git-vue-plu
 
 「概览」卡片里还有一个默认收起的「诊断数据」：`PREFIX`、`PATH`、`apk` 实际路径、四个包的状态。所有命令执行前都会先注入标准 `PATH`（含 `/sbin`，因为 Alpine 的 `apk` 在 `/sbin/apk`），所以即使系统 `PATH` 不完整，`apk` 和 `git` 也能找到。
 
-### “点了修复还是不行 / 日志里写已存在 1、新建 0”
+### “命令环境不可用 / Command exited with code: 127”
 
-那行日志只说明 Acode 自己的 `init-sandbox.sh` 里只有 1 个符号链接、且它已经存在，所以修复本来就没有事情可做——它 **不会** 帮你安装 git。直接点「一键修好」即可：它会补装缺失的包，并用绝对路径调用 `apk` 绕开 PATH 问题；如果确实装不上，它会自动打开终端把原始报错给你看。
+127 不是“git 没装”，而是 Acode 的 `alpine` 执行模式把命令当**参数**传给 `init-alpine.sh`，最后一行是 `exec "$@"` —— 一条 shell 命令行会被当成程序名去找，直接 127。终端不受影响，因为终端走的是交互 shell。1.3.4 起所有 Alpine 命令都包在 `sh -c '...'` 里，这个问题不再出现；若你在终端里手动装过 git/node，装 1.3.4 后直接「一键修好」就能接管。
 
 ### 一键启动 Vue
 
