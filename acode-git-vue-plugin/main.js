@@ -17,7 +17,7 @@
   "use strict";
 
   var PLUGIN_ID = "com.lishi.acode-git-vue";
-  var VERSION = "1.3.1";
+  var VERSION = "1.3.2";
   var SIDEBAR_ICON_NAME = "agv-git-icon";
   var CONFIG_KEY = PLUGIN_ID + ".config";
   var JOURNAL_KEY = PLUGIN_ID + ".journal";
@@ -443,16 +443,36 @@
 
   /* `apk info -e` is the only reliable "is this package installed" probe.
    * One command per package, no shell loops (Acode wraps commands in `sh -c`). */
-  function apkPresenceCommand(names) {
+  /* Alpine keeps apk in /sbin, which is missing from the PATH an Android shell
+   * hands to a plugin. Every sandboxed command therefore starts with this
+   * prologue, and apk is also callable by absolute path. */
+  var ALPINE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+  function alpinePrologue() {
+    /* $PATH and $PREFIX must reach the shell unexpanded, so the dollar signs
+     * are assembled at runtime and every literal stays single quoted. */
+    var d = "$";
+    return 'export PATH="' + ALPINE_PATH + d + '{PREFIX:+:' + d + 'PREFIX/bin}:' + d + 'PATH"; ';
+  }
+
+  function apkBinary(apkPath) {
+    var value = String(apkPath == null ? "" : apkPath).trim();
+    if (!/^\/[A-Za-z0-9._/-]*apk$/.test(value)) return "apk";
+    return shq(value);
+  }
+
+  function apkPresenceCommand(names, apkPath) {
+    var apk = apkBinary(apkPath);
     return sanitizePackageNames(names).map(function (name) {
-      return "apk info -e " + name + " >/dev/null 2>&1 && echo " + name + "=1 || echo " + name + "=0";
+      return apk + " info -e " + name + " >/dev/null 2>&1 && echo " + name + "=1 || echo " + name + "=0";
     }).join("; ");
   }
 
-  function apkInstallCommand(names) {
+  function apkInstallCommand(names, apkPath) {
     var clean = sanitizePackageNames(names);
     if (!clean.length) return "";
-    return "apk update && apk add --no-cache " + clean.join(" ");
+    var apk = apkBinary(apkPath);
+    return apk + " update && " + apk + " add --no-cache " + clean.join(" ");
   }
 
   function apkRemoveCommand(names) {
@@ -593,7 +613,8 @@
       headline: "命令行环境不可用",
       detail: mode === "android"
         ? "当前在 Android 系统环境执行；git / node 只存在于 Alpine，请在插件设置里启用 Alpine 沙箱"
-        : "Alpine 已安装但 apk 也不可用，点「诊断」查看原始输出后再决定下一步",
+        : "找不到 apk（PATH 或 Alpine 初始化问题）。点「一键修好」：先修 PATH，再按绝对路径调用 apk，" +
+          "装不上会自动打开终端给你看原始报错",
       missing: missing,
       installable: true,
       action: "diagnose"
@@ -1433,7 +1454,8 @@
     if (!executor || typeof executor.execute !== "function") {
       throw new Error("Acode Executor 不可用：请升级 Acode 或检查终端组件是否启用");
     }
-    return executor.execute(command, !!alpine);
+    var text = !!alpine ? alpinePrologue() + command : command;
+    return executor.execute(text, !!alpine);
   };
 
   AcodePlugin.prototype.useAlpine = function () {
@@ -1449,7 +1471,8 @@
     if (!executor || typeof executor.start !== "function") {
       throw new Error("Acode Executor 不可用：无法启动后台进程");
     }
-    return executor.start(command, onData, this.useAlpine());
+    var text = this.useAlpine() ? alpinePrologue() + command : command;
+    return executor.start(text, onData, this.useAlpine());
   };
 
   AcodePlugin.prototype.logLine = function (line) {
@@ -1772,9 +1795,14 @@
       this.state.diagnostics = { raw: "", error: "Executor 不可用", packages: {}, at: Date.now() };
       return Promise.resolve(this.state.diagnostics);
     }
+    /* Alpine ships apk in /sbin; an Android PATH often lacks it, so probe by
+     * absolute path as well and keep whichever answers first. */
     var command =
       "echo PREFIX=$PREFIX; echo PATH=$PATH; " +
-      "command -v apk >/dev/null 2>&1 && echo apk=1 || echo apk=0; " +
+      "if command -v apk >/dev/null 2>&1; then echo APK=$(command -v apk); " +
+      "elif [ -x /sbin/apk ]; then echo APK=/sbin/apk; " +
+      "elif [ -x /usr/bin/apk ]; then echo APK=/usr/bin/apk; " +
+      "else echo APK=; fi; " +
       "command -v git >/dev/null 2>&1 && echo gitbin=1 || echo gitbin=0; " +
       apkPresenceCommand(TOOL_PACKAGES);
     return Promise.resolve().then(function () {
@@ -1782,10 +1810,13 @@
     }).then(function (text) {
       var flags = parseFlags(text);
       var values = parseKeyValues(text);
+      var apkPath = values.APK || "";
+      flags.apk = !!apkPath;
       var diagnostics = {
         raw: String(text || ""),
         prefix: values.PREFIX || "",
         path: values.PATH || "",
+        apkPath: apkPath,
         packages: flags,
         at: Date.now()
       };
@@ -1866,13 +1897,19 @@
           throw new Error("Alpine 尚未初始化：请先在 Acode 里打开一次终端完成初始化，再回来安装");
         }
         self.logLine("> 读取已安装的包，避免把原本就有的当成自己装的");
-        return Promise.resolve().then(function () {
-          return executor.execute(apkPresenceCommand(TOOL_PACKAGES), self.useAlpine());
-        }).then(function (text) {
-          var presence = parseFlags(text);
-          var known = Object.keys(presence).length;
+        return self.diagnoseEnvironment().then(function (diagnostics) {
+          var apkPath = diagnostics && diagnostics.apkPath;
+          var packages = (diagnostics && diagnostics.packages) || {};
+          if (!apkPath) {
+            throw new Error("找不到 apk：点「在终端中安装」手动执行，或确认 Alpine 已完成初始化");
+          }
+          var presence = {};
+          TOOL_PACKAGES.forEach(function (name) {
+            presence[name] = !!packages[name];
+          });
+          var known = Object.keys(packages).length;
           if (!known) {
-            throw new Error("无法读取 apk 包状态（可能 apk 不可用），已取消安装以免误删。可点「在终端中安装」手动执行");
+            throw new Error("无法读取 apk 包状态，已取消安装以免误删。可点「在终端中安装」手动执行");
           }
           var journal = recordApkSnapshot(self.readJournal(), presence);
           var missing = TOOL_PACKAGES.filter(function (name) { return !presence[name]; });
@@ -1890,7 +1927,7 @@
           }
           self.logLine("[工具链] 待安装：" + missing.join(" ") + "（已登记到安装台账，「维护」页可一键清除）");
           return Promise.resolve().then(function () {
-            return executor.start(apkInstallCommand(missing), function (type, data) {
+            return executor.start(alpinePrologue() + apkInstallCommand(missing, apkPath), function (type, data) {
               if (type === "exit") {
                 var code = String(data).trim();
                 self.logLine("[工具链] apk 退出码 " + code);
@@ -1913,6 +1950,58 @@
         });
       });
     });
+  };
+
+  /* One button for the user. It never asks them to choose a cause: it checks the
+   * sandbox, repairs links, finds apk by absolute path, installs what is missing
+   * and re-detects. If nothing can run, it opens a terminal with the command. */
+  AcodePlugin.prototype.oneTapFix = function () {
+    var self = this;
+    return this.withBusy(function () {
+      return self.terminalInstalled().then(function (installed) {
+        if (!installed) {
+          self.logLine("[一键修好] Alpine 还没装好：打开终端触发 Acode 的安装流程");
+          return self.openInstallTerminal().then(function () {
+            self.setEnvState({
+              status: "blocked",
+              detail: "已打开终端：等 Alpine 初始化完成后，再点一次「一键修好」"
+            });
+            self.render();
+            return null;
+          });
+        }
+        return self.ensureEnvironment(true).then(function () {
+          self.logDiagnostics();
+          var caps = self.state.caps || {};
+          if (caps.git && caps.node && caps.npm) {
+            self.logLine("[一键修好] 工具链已就绪，无需处理");
+            return null;
+          }
+          var diagnostics = self.state.diagnostics || {};
+          if (!diagnostics.apkPath) {
+            self.logLine("[一键修好] 找不到 apk：打开终端，请在其中查看 apk 的真实报错");
+            return self.openInstallTerminal();
+          }
+          self.logLine("[一键修好] 使用 " + diagnostics.apkPath + " 安装缺少的包");
+          return self.installTools();
+        });
+      });
+    });
+  };
+
+  AcodePlugin.prototype.diagnosticsSummary = function () {
+    var diagnostics = this.state.diagnostics;
+    if (!diagnostics) return "";
+    var lines = [
+      "PREFIX=" + (diagnostics.prefix || "(空)"),
+      "PATH=" + (diagnostics.path || "(空)"),
+      "apk=" + (diagnostics.apkPath || "找不到"),
+      "gitbin=" + ((diagnostics.packages && diagnostics.packages.gitbin) ? "有" : "无")
+    ];
+    TOOL_PACKAGES.forEach(function (name) {
+      lines.push(name + "=" + (diagnostics.packages && diagnostics.packages[name] ? "1" : "0"));
+    });
+    return lines.join(String.fromCharCode(10));
   };
 
   /* ---------- maintenance: install journal + one-click cleanup ---------- */
@@ -3164,6 +3253,7 @@
         });
       },
       installTools: function (self) { return self.installTools(); },
+      oneTapFix: function (self) { return self.oneTapFix(); },
       installInTerminal: function (self) {
         return self.withBusy(function () {
           return self.openInstallTerminal().then(function () {
@@ -3419,16 +3509,20 @@
       }).join("") +
       "</div>" +
       '<div class="agv-actions">' +
-      '<button type="button" class="agv-btn" data-action="detect">检测环境</button>' +
-      '<button type="button" class="agv-btn primary" data-action="installTools">一键安装工具链</button>' +
+      '<button type="button" class="agv-btn primary" data-action="oneTapFix">一键修好</button>' +
+      '<button type="button" class="agv-btn" data-action="detect">重新检测</button>' +
       '<button type="button" class="agv-btn" data-action="installInTerminal">在终端中安装</button>' +
-      '<button type="button" class="agv-btn" data-action="fixEnv">修复链接</button>' +
+      '<button type="button" class="agv-btn" data-action="fixEnv">只修链接</button>' +
       '<button type="button" class="agv-btn" data-action="diagnose">诊断</button>' +
       "</div>" +
       '<p class="agv-hint">git / node / npm 装在 Acode 的 Alpine 终端里。若四项全缺，先在 Acode 终端打开一次完成初始化，再回来安装。' +
       (owned.length ? "本插件已登记安装：" + escapeHtml(owned.join(" / ")) + "。" : "") +
       "</p>" +
       '<p class="agv-hint mono">' + escapeHtml(this.state.capsText || "") + "</p>" +
+      (this.state.env.status === "blocked" && this.state.diagnostics
+        ? '<details class="agv-logbox"><summary>诊断数据（点开看原始事实）</summary>' +
+          '<pre class="agv-log">' + escapeHtml(this.diagnosticsSummary()) + "</pre></details>"
+        : "") +
       "</section>" +
       '<section class="agv-card">' +
       "<h3>项目目录</h3>" +
@@ -3738,8 +3832,11 @@
       ? '<div class="agv-status bad" style="margin:0 4px 10px"><i class="agv-dot bad"></i>' +
         '<div class="agv-status-text"><b>' + escapeHtml(env.headline || "环境不可用") + "</b><span>" +
         escapeHtml(env.detail || "") + "</span></div>" +
-        '<button type="button" class="agv-btn" data-action="fixEnv">修复</button>' +
-        '<button type="button" class="agv-btn primary" data-action="installTools">安装</button></div>'
+'<div class="agv-actions" style="margin:0;flex:0 0 auto">' +
+        '<button type="button" class="agv-btn primary" data-action="oneTapFix">一键修好</button>' +
+        '<button type="button" class="agv-btn" data-action="installInTerminal">在终端中安装</button>' +
+        '<button type="button" class="agv-btn" data-action="diagnose">诊断</button>' +
+        "</div></div>"
       : "";
     this.root.innerHTML =
       '<div class="agv">' +
@@ -3829,6 +3926,8 @@
     capabilityText: capabilityText,
     summarizeEnvironment: summarizeEnvironment,
     sanitizePackageNames: sanitizePackageNames,
+    alpinePrologue: alpinePrologue,
+    ALPINE_PATH: ALPINE_PATH,
     apkPresenceCommand: apkPresenceCommand,
     apkInstallCommand: apkInstallCommand,
     apkRemoveCommand: apkRemoveCommand,

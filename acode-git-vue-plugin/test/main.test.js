@@ -419,8 +419,9 @@ test("the env banner only appears for a measured blockage", () => {
   plugin.state.env = { status: "blocked", level: "blocked", ready: false, detail: "git 不可用", headline: "命令行环境不可用", missing: ["git"] };
   plugin.render();
   assert.match(plugin.root.innerHTML, /agv-status bad/);
-  assert.match(plugin.root.innerHTML, /data-action="fixEnv"/);
-  assert.match(plugin.root.innerHTML, /data-action="installTools"/);
+  assert.match(plugin.root.innerHTML, /data-action="oneTapFix"/);
+  assert.match(plugin.root.innerHTML, /data-action="installInTerminal"/);
+  assert.match(plugin.root.innerHTML, /data-action="diagnose"/);
 
   // ready: no banner either
   plugin.state.env = { status: "ready", level: "ok", ready: true, detail: "ok", headline: "环境就绪 · alpine", missing: [] };
@@ -933,7 +934,8 @@ test("a missing apk package is reported as 'not installed', not as a broken link
     if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return 'ln -s "/n/a.so" "$PREFIX/a.so"';
     if (/echo L0/.test(command)) return "L0=1";
     if (/echo PREFIX=/.test(command)) {
-      return "PREFIX=/data/user/0/acode/files/usr\nPATH=/usr/bin:/bin\napk=1\ngitbin=0\ngit=0\nnodejs=0\nnpm=0\npython3=0";
+      return "PREFIX=/data/user/0/acode/files/usr\nPATH=/usr/bin:/bin\nAPK=/sbin/apk\n" +
+        "gitbin=0\ngit=0\nnodejs=0\nnpm=0\npython3=0";
     }
     if (/command -v git/.test(command)) return "git=0\nnode=0\nnpm=0\npython3=0\nbusybox=1";
     if (/apk info -e/.test(command)) {
@@ -950,16 +952,17 @@ test("a missing apk package is reported as 'not installed', not as a broken link
   plugin.state.tab = "home";
   delete plugin.render;
   plugin.render();
-  assert.match(plugin.root.innerHTML, /data-action="installTools"/);
+  assert.match(plugin.root.innerHTML, /data-action="oneTapFix"/);
   assert.match(plugin.root.innerHTML, /data-action="diagnose"/);
-  assert.doesNotMatch(plugin.root.innerHTML, /data-action="fixEnv">修复环境/);
+  // "go repair the links" must no longer be the primary path
+  assert.doesNotMatch(plugin.root.innerHTML, /class="agv-btn primary" data-action="fixEnv"/);
 });
 
 test("a package that exists but has no binary is reported as a link/PATH problem", async () => {
   const { plugin } = fakeEnvPlugin((command) => {
     if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return 'ln -s "/n/a.so" "$PREFIX/a.so"';
     if (/echo L0/.test(command)) return "L0=1";
-    if (/echo PREFIX=/.test(command)) return "PREFIX=/data/x\nPATH=/usr/bin\napk=1\ngitbin=0\ngit=1\nnodejs=1\nnpm=1\npython3=1";
+    if (/echo PREFIX=/.test(command)) return "PREFIX=/data/x\nPATH=/usr/bin\nAPK=/sbin/apk\ngitbin=0\ngit=1\nnodejs=1\nnpm=1\npython3=1";
     if (/command -v git/.test(command)) return "git=0\nnode=0\nnpm=0\npython3=0\nbusybox=1";
     if (/apk info -e/.test(command)) return "apk=1\ngitbin=0\ngit=1\nnodejs=1\nnpm=1\npython3=1";
     return "";
@@ -970,6 +973,7 @@ test("a package that exists but has no binary is reported as a link/PATH problem
   plugin.state.tab = "home";
   delete plugin.render;
   plugin.render();
+  assert.match(plugin.root.innerHTML, /data-action="oneTapFix"/);
   assert.match(plugin.root.innerHTML, /data-action="fixEnv"/);
 });
 
@@ -1016,4 +1020,118 @@ test("one-click install opens a visible terminal and types the apk command", asy
   assert.equal(written.length, 1);
   assert.equal(written[0].id, "term-1");
   assert.match(written[0].data, /^apk update && apk add --no-cache git nodejs npm python3\r$/);
+});
+
+test("the sandbox prologue keeps shell variables unexpanded", () => {
+  const prologue = api.alpinePrologue();
+  assert.match(prologue, /^export PATH="/);
+  assert.ok(prologue.includes("${PREFIX:+:$PREFIX/bin}"), "must expand PREFIX in the sandbox");
+  assert.ok(prologue.includes("$PATH"), "must append the sandbox PATH");
+  assert.ok(prologue.includes(api.ALPINE_PATH), "must include the standard sbin dirs");
+  // a host PATH leaking in would mean the template got evaluated too early
+  assert.doesNotMatch(prologue, /[A-Za-z]:\\|[Cc]:\/|\/c\/Users/);
+});
+
+test("apk helpers accept an absolute binary but reject injected paths", () => {
+  assert.match(api.apkPresenceCommand(["git"], "/sbin/apk"), /^'\/sbin\/apk' info -e git /);
+  assert.match(api.apkInstallCommand(["git"], "/sbin/apk"), /^'\/sbin\/apk' update && '\/sbin\/apk' add --no-cache git$/);
+  const injected = api.apkInstallCommand(["git"], "/sbin/apk; rm -rf /");
+  assert.match(injected, /^apk update/);
+  assert.doesNotMatch(injected, /rm -rf/);
+});
+
+test("one-tap fix repairs, installs with the discovered apk and records it", async () => {
+  const store = fakeStorage();
+  globalThis.localStorage = store;
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  globalThis.Terminal = { async isInstalled() { return true; } };
+  const executed = [];
+  const started = [];
+  globalThis.Executor = {
+    async execute(command) {
+      executed.push(command);
+      if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return 'ln -s "/n/a.so" "$PREFIX/a.so"';
+      if (/echo L0/.test(command)) return "L0=1";
+      if (/echo PREFIX=/.test(command)) {
+        return "PREFIX=/data/x\nPATH=/usr/bin\nAPK=/sbin/apk\ngitbin=0\ngit=0\nnodejs=0\nnpm=0\npython3=0";
+      }
+      if (/command -v git/.test(command)) return "git=0\nnode=0\nnpm=0\npython3=0\nbusybox=1";
+      return "";
+    },
+    async start(command) {
+      started.push(command);
+      return "uuid-1";
+    },
+    async stop() { return "ok"; }
+  };
+  const plugin = new api.AcodePlugin();
+  plugin.acode = { require: () => ({ add() {}, remove() {} }), pushNotification() {} };
+  plugin.root = { querySelector: () => null, appendChild() {}, innerHTML: "" };
+  plugin.secrets = { get: async () => "", set: async () => {}, remove: async () => {} };
+  plugin.render = () => {};
+  plugin.renderSidebar = () => {};
+
+  await plugin.oneTapFix();
+  assert.equal(started.length, 1);
+  assert.match(started[0], /^export PATH=/);
+  assert.match(started[0], /'\/sbin\/apk' update && '\/sbin\/apk' add --no-cache git nodejs npm python3$/);
+  const journal = JSON.parse(store.getItem(api.JOURNAL_KEY));
+  assert.equal(journal.apk.git.installedByUs, true);
+  assert.equal(journal.apk.git.preexisting, false);
+});
+
+test("one-tap fix falls back to a visible terminal when apk is missing", async () => {
+  const store = fakeStorage();
+  globalThis.localStorage = store;
+  globalThis.document = { createElement: () => ({ className: "", textContent: "" }) };
+  globalThis.Terminal = { async isInstalled() { return true; } };
+  globalThis.Executor = {
+    async execute(command) {
+      if (/cat "\$PREFIX\/init-sandbox\.sh"/.test(command)) return 'ln -s "/n/a.so" "$PREFIX/a.so"';
+      if (/echo L0/.test(command)) return "L0=1";
+      if (/echo PREFIX=/.test(command)) return "PREFIX=/data/x\nPATH=/usr/bin\nAPK=\ngitbin=0\ngit=0\nnodejs=0\nnpm=0\npython3=0";
+      if (/command -v git/.test(command)) return "git=0\nnode=0\nnpm=0\npython3=0\nbusybox=1";
+      return "";
+    },
+    async start() { return "uuid"; },
+    async stop() { return "ok"; }
+  };
+  const written = [];
+  let opened = 0;
+  const plugin = new api.AcodePlugin();
+  plugin.acode = {
+    require: (name) => {
+      if (name === "terminal") {
+        return {
+          createServer: async () => { opened += 1; return { id: "t1" }; },
+          write: async (id, data) => { written.push(data); return "ok"; }
+        };
+      }
+      return { add() {}, remove() {} };
+    }
+  };
+  plugin.root = { querySelector: () => null, appendChild() {}, innerHTML: "" };
+  plugin.secrets = { get: async () => "", set: async () => {}, remove: async () => {} };
+  plugin.render = () => {};
+  plugin.renderSidebar = () => {};
+
+  await plugin.oneTapFix();
+  assert.equal(opened, 1);
+  assert.equal(written.length, 1);
+  assert.match(written[0], /apk update && apk add --no-cache git nodejs npm python3\r/);
+});
+
+test("diagnostics summary is human readable and shows the apk path", async () => {
+  const plugin = new api.AcodePlugin();
+  plugin.state.diagnostics = {
+    prefix: "/data/x",
+    path: "/usr/bin",
+    apkPath: "/sbin/apk",
+    packages: { apk: true, git: false, gitbin: false, nodejs: false }
+  };
+  const text = plugin.diagnosticsSummary();
+  assert.match(text, /PREFIX=\/data\/x/);
+  assert.match(text, /apk=\/sbin\/apk/);
+  assert.match(text, /git=0/);
+  assert.equal(plugin.diagnosticsSummary !== undefined, true);
 });
